@@ -232,9 +232,11 @@ def test_s2s_auto_hub_masquerade_and_hot_attached_multi_nic(monkeypatch, tmp_pat
     try:
         # 1. Single private NIC (ens4): allow_vpc=True gets masquerade out ens4; allow_vpc=False gets none; docker0 ignored!
         fw = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
-        assert 'ip saddr 172.16.1.0/24 ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw
+        nat_part = fw.split('chain nat {', 1)[1]
+        assert 'ip saddr 172.16.1.0/24 ip daddr 172.16.50.0/24 oifname "ens4" masquerade' in nat_part
+        assert 'meta ipsec exists' not in nat_part  # postrouting NAT must not use meta ipsec exists (rejected by nft)
         assert '172.17.0.0/16' not in fw
-        assert 'ip saddr 10.222.0.0/24 ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' not in fw
+        assert 'ip saddr 10.222.0.0/24 ip daddr 172.16.50.0/24 oifname "ens4" masquerade' not in nat_part
 
         # 2. Edit S2S site to add a new remote LAN subnet + add a site_id static route -> all automatically masqueraded!
         upd = c.put(f"/api/sites/{site_on['id']}", json={'subnets': '172.16.1.0/24,10.221.61.0/24'})
@@ -242,19 +244,20 @@ def test_s2s_auto_hub_masquerade_and_hot_attached_multi_nic(monkeypatch, tmp_pat
         extra_rt = c.post('/api/routes', json={'name': 'behind-jbbk', 'destination_cidr': '192.168.99.0/24', 'site_id': site_on['id']}).json()
         fw2 = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
         for sub in ('172.16.1.0/24', '10.221.61.0/24', '192.168.99.0/24'):
-            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw2
+            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 oifname "ens4" masquerade' in fw2
 
         # 3. Hot-attach NEW private NIC ens5 (10.10.9.0/24) to VM -> vpc_cidrs, swanctl local_ts, forward, and ens5 masquerade all sync!
         current_routes['v'] = kroutes_hot_nic
         assert store.vpc_cidrs() == ['172.16.50.0/24', '10.10.9.0/24']
         fw3 = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
         for sub in ('172.16.1.0/24', '10.221.61.0/24', '192.168.99.0/24'):
-            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw3
-            assert f'ip saddr {sub} ip daddr 10.10.9.0/24 meta ipsec exists oifname "ens5" masquerade' in fw3
+            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 oifname "ens4" masquerade' in fw3
+            assert f'ip saddr {sub} ip daddr 10.10.9.0/24 oifname "ens5" masquerade' in fw3
             assert f'ip saddr {sub} ip daddr 10.10.9.0/24 meta ipsec exists accept' in fw3
-        # Ensure zero duplicate masquerade lines
+        # Ensure zero duplicate masquerade lines and zero meta ipsec in chain nat
         nat_sec = fw3.split('chain nat {', 1)[1]
-        assert nat_sec.count('ip saddr 172.16.1.0/24 ip daddr 10.10.9.0/24 meta ipsec exists oifname "ens5" masquerade') == 1
+        assert 'meta ipsec exists' not in nat_sec
+        assert nat_sec.count('ip saddr 172.16.1.0/24 ip daddr 10.10.9.0/24 oifname "ens5" masquerade') == 1
 
         # 4. network.reconcile() updates swanctl.conf + revokes ONLY the changed S2S site so Zero-Touch spoke renegotiates!
         conf_file = tmp_path / 'vpnaas.conf'

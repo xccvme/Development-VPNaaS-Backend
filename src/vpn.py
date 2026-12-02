@@ -4,6 +4,7 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 from fastapi import HTTPException
 from store import (
@@ -73,7 +74,12 @@ def is_full(user):
 def run(args, timeout=20, input=None):
     result = subprocess.run(args, input=input, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
-        raise RuntimeError('VPN command failed')
+        err = (result.stderr or result.stdout or '').strip()
+        safe_lines = [l for l in err.splitlines() if 'secret' not in l.lower() and 'psk' not in l.lower()]
+        snippet = ' | '.join(safe_lines)[:400]
+        cmd = str(args[0]) if args else 'cmd'
+        print(f'[vpnaas] {cmd} failed (rc={result.returncode}): {snippet}', file=sys.stderr, flush=True)
+        raise RuntimeError(f'VPN command failed ({cmd})')
     return result.stdout
 
 
@@ -706,7 +712,7 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
                 key = (sub, local_net, out_if)
                 if key not in s2s_nat_seen:
                     s2s_nat_seen.add(key)
-                    lines.append(f'ip saddr {sub} ip daddr {local_net} meta ipsec exists oifname "{out_if}" masquerade')
+                    lines.append(f'ip saddr {sub} ip daddr {local_net} oifname "{out_if}" masquerade')
     lines += [f'ip saddr {v} oifname "{pub_if}" snat to {pub_ip}' for v in full]
     lines += ['}', '}']
     text = '\n'.join(lines) + '\n'
@@ -790,7 +796,8 @@ def _apply_locked():
         atomic(pathlib.Path('/opt/vpnaas/firewall.nft'), rules)
         if not route_auto:
             apply_routes(routes)
-    except Exception:
+    except Exception as exc:
+        print(f'[vpnaas-apply] rollback triggered ({type(exc).__name__}): {exc}', file=sys.stderr, flush=True)
         atomic(CONF, old)
         try:
             reload_config()

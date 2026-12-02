@@ -358,7 +358,7 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
             for sub in s_nets:
                 if l_net_obj.overlaps(ipaddress.IPv4Network(sub)):
                     continue
-                rule = f'ip saddr {sub} ip daddr {local_net} meta ipsec exists oifname "{dev}" masquerade'
+                rule = f'ip saddr {sub} ip daddr {local_net} oifname "{dev}" masquerade'
                 if rule not in s2s_nat_seen:
                     s2s_nat_seen.add(rule)
                     s2s_nat.append(rule)
@@ -369,7 +369,7 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
     for line in lines:
         if line.startswith(f'ip saddr {pool} ip daddr ') and ' snat to ' in line:
             continue
-        if ' meta ipsec exists oifname "' in line and line.endswith(' masquerade'):
+        if ' oifname "' in line and line.endswith(' masquerade'):
             continue
         if ' snat to ' in line:
             line = line.split(' snat to ')[0] + ' masquerade'
