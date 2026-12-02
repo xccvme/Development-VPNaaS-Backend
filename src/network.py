@@ -340,11 +340,36 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
                 grant_map[f'ip saddr {v} ip daddr {cidr} accept'] = entry
                 grant_map[f'ip saddr {v} ip daddr {cidr} rt ipsec exists accept'] = entry
 
+    # Resolve exact live private NIC (ens4, ens5, ...) for S2S -> VPC/LAN masquerade.
+    from store import site_effective_subnets, ts_split, vpc_cidrs
+    vpc_and_routes = vpc_cidrs(routes)
+    s2s_nat = []
+    s2s_nat_seen = set()
+    for s in (sites or []):
+        if not s.get('enabled', True) or not s.get('allow_vpc', True):
+            continue
+        s_nets = site_effective_subnets(s, routes if routes is not None else [])
+        s_local_nets = ts_split(s['local_ts']) if s.get('local_ts') else vpc_and_routes
+        for local_net in s_local_nets:
+            dev = private_route(local_net, kroutes, public)
+            if not dev:
+                continue
+            l_net_obj = ipaddress.IPv4Network(local_net)
+            for sub in s_nets:
+                if l_net_obj.overlaps(ipaddress.IPv4Network(sub)):
+                    continue
+                rule = f'ip saddr {sub} ip daddr {local_net} meta ipsec exists oifname "{dev}" masquerade'
+                if rule not in s2s_nat_seen:
+                    s2s_nat_seen.add(rule)
+                    s2s_nat.append(rule)
+
     lines = text.splitlines()
     out = []
     nat = []
     for line in lines:
         if line.startswith(f'ip saddr {pool} ip daddr ') and ' snat to ' in line:
+            continue
+        if ' meta ipsec exists oifname "' in line and line.endswith(' masquerade'):
             continue
         if ' snat to ' in line:
             line = line.split(' snat to ')[0] + ' masquerade'
@@ -356,6 +381,7 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
         out.append(line)
         if line.startswith('chain nat {'):
             out.extend(nat)
+            out.extend(s2s_nat)
 
     # Recheck every outbound VPN packet before established-flow acceptance:
     # detached private routes must not leak an existing flow via public default.
@@ -367,9 +393,17 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
     return '\n'.join(out) + '\n'
 
 
+def _extract_site_blocks(conf_text):
+    """Extract {site_id: block_text} for site-n-<id> blocks to detect targeted SA renegotiations."""
+    found = {}
+    for m in re.finditer(r'(?m)^site-n-(\d+) \{.*?^\}', conf_text or '', re.S):
+        found[int(m.group(1))] = m.group(0)
+    return found
+
+
 def reconcile():
-    from vpn import CONF, firewall, run, atomic, lan_cidr, render, reload_config
-    from store import LAN_PLACEHOLDER, rows
+    from vpn import CONF, firewall, run, atomic, render, reload_config, revoke
+    from store import rows
     from pathlib import Path
     with configuration_lock():
         try:
@@ -378,13 +412,22 @@ def reconcile():
             pass
         conns, users, pols = rows('connections'), rows('users'), rows('policies')
         sites, groups, routes = rows('sites'), rows('groups'), rows('routes')
-        # If private NIC was hot-attached after boot (LAN_CIDR placeholder), keep swanctl.conf local_ts in sync too.
-        if lan_cidr() == LAN_PLACEHOLDER and (sites or users):
+        # Keep swanctl.conf local_ts in sync whenever private NICs are hot-attached or detached.
+        if sites or users:
             try:
                 rendered = render(conns, users, sites=sites, groups=groups, policies=pols, certs=rows('certs'), routes=routes)
-                if not CONF.exists() or CONF.read_text() != rendered:
+                old_conf = CONF.read_text() if CONF.exists() else ''
+                if old_conf != rendered:
                     atomic(CONF, rendered)
                     reload_config()
+                    old_blocks = _extract_site_blocks(old_conf)
+                    new_blocks = _extract_site_blocks(rendered)
+                    for sid, new_blk in new_blocks.items():
+                        if sid in old_blocks and old_blocks[sid] != new_blk:
+                            try:
+                                revoke('sites', sid)
+                            except Exception:
+                                pass
             except Exception:
                 pass
         rules = firewall(conns, users, pols, sites=sites, groups=groups, routes=routes)

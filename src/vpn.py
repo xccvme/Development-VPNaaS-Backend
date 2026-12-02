@@ -689,6 +689,24 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
         if r['destination_cidr'] != l_cidr:
             out_if = r.get('interface') or l_if
             lines.append(f'ip saddr {pool} ip daddr {r["destination_cidr"]} oifname "{out_if}" snat to {l_ip}')
+    # Multi-Site S2S -> VPC/LAN Hub-side masquerade when allow_vpc=True (cloud/OpenStack anti-spoofing & return-route friendly).
+    local_route_if = {r['destination_cidr']: (r.get('interface') or l_if) for r in local_static_routes}
+    s2s_nat_seen = set()
+    for s in sites:
+        if not s.get('enabled', True) or not s.get('allow_vpc', True):
+            continue
+        s_nets = site_effective_subnets(s, routes)
+        s_local_nets = ts_split(s['local_ts']) if s.get('local_ts') else vpc_and_routes
+        for local_net in s_local_nets:
+            l_net_obj = ipaddress.IPv4Network(local_net)
+            out_if = local_route_if.get(local_net, l_if)
+            for sub in s_nets:
+                if l_net_obj.overlaps(ipaddress.IPv4Network(sub)):
+                    continue
+                key = (sub, local_net, out_if)
+                if key not in s2s_nat_seen:
+                    s2s_nat_seen.add(key)
+                    lines.append(f'ip saddr {sub} ip daddr {local_net} meta ipsec exists oifname "{out_if}" masquerade')
     lines += [f'ip saddr {v} oifname "{pub_if}" snat to {pub_ip}' for v in full]
     lines += ['}', '}']
     text = '\n'.join(lines) + '\n'

@@ -206,3 +206,83 @@ def test_diagnostics_directional_intersite_allow_and_route_site_overlap():
             c.delete(f"/api/routes/{rt['id']}")
         c.delete(f"/api/sites/{sb['id']}")
         c.delete(f"/api/sites/{sa['id']}")
+
+
+def test_s2s_auto_hub_masquerade_and_hot_attached_multi_nic(monkeypatch, tmp_path):
+    """S2S with allow_vpc=True auto-masquerades out each live private NIC (including hot-attached NICs) and updates on site subnet edits."""
+    import store
+    kroutes_initial = [
+        {'dst': 'default', 'dev': 'ens3', 'metric': 100},
+        {'dst': '172.16.50.0/24', 'dev': 'ens4', 'protocol': 'kernel'},
+        {'dst': '172.17.0.0/16', 'dev': 'docker0', 'protocol': 'kernel'},
+    ]
+    kroutes_hot_nic = kroutes_initial + [
+        {'dst': '10.10.9.0/24', 'dev': 'ens5', 'protocol': 'kernel'},
+    ]
+    current_routes = {'v': kroutes_initial}
+    monkeypatch.setattr(network, 'snapshot', lambda: current_routes['v'])
+    monkeypatch.setenv('VPNAAS_ROUTE_AUTO', '1')
+    monkeypatch.setenv('VPNAAS_LAN_CIDR', '172.16.50.0/24')
+    monkeypatch.setenv('VPNAAS_LAN_IF', 'ens4')
+
+    c = client()
+    site_on = c.post('/api/sites', json={'name': 'jbbk-nat', 'subnets': '172.16.1.0/24', 'allow_vpc': True}).json()
+    site_off = c.post('/api/sites', json={'name': 'jbbk-novpc', 'subnets': '10.222.0.0/24', 'allow_vpc': False}).json()
+    extra_rt = None
+    try:
+        # 1. Single private NIC (ens4): allow_vpc=True gets masquerade out ens4; allow_vpc=False gets none; docker0 ignored!
+        fw = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
+        assert 'ip saddr 172.16.1.0/24 ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw
+        assert '172.17.0.0/16' not in fw
+        assert 'ip saddr 10.222.0.0/24 ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' not in fw
+
+        # 2. Edit S2S site to add a new remote LAN subnet + add a site_id static route -> all automatically masqueraded!
+        upd = c.put(f"/api/sites/{site_on['id']}", json={'subnets': '172.16.1.0/24,10.221.61.0/24'})
+        assert upd.status_code == 200
+        extra_rt = c.post('/api/routes', json={'name': 'behind-jbbk', 'destination_cidr': '192.168.99.0/24', 'site_id': site_on['id']}).json()
+        fw2 = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
+        for sub in ('172.16.1.0/24', '10.221.61.0/24', '192.168.99.0/24'):
+            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw2
+
+        # 3. Hot-attach NEW private NIC ens5 (10.10.9.0/24) to VM -> vpc_cidrs, swanctl local_ts, forward, and ens5 masquerade all sync!
+        current_routes['v'] = kroutes_hot_nic
+        assert store.vpc_cidrs() == ['172.16.50.0/24', '10.10.9.0/24']
+        fw3 = vpn.firewall([], [], [], sites=store.rows('sites'), routes=store.rows('routes'))
+        for sub in ('172.16.1.0/24', '10.221.61.0/24', '192.168.99.0/24'):
+            assert f'ip saddr {sub} ip daddr 172.16.50.0/24 meta ipsec exists oifname "ens4" masquerade' in fw3
+            assert f'ip saddr {sub} ip daddr 10.10.9.0/24 meta ipsec exists oifname "ens5" masquerade' in fw3
+            assert f'ip saddr {sub} ip daddr 10.10.9.0/24 meta ipsec exists accept' in fw3
+        # Ensure zero duplicate masquerade lines
+        nat_sec = fw3.split('chain nat {', 1)[1]
+        assert nat_sec.count('ip saddr 172.16.1.0/24 ip daddr 10.10.9.0/24 meta ipsec exists oifname "ens5" masquerade') == 1
+
+        # 4. network.reconcile() updates swanctl.conf + revokes ONLY the changed S2S site so Zero-Touch spoke renegotiates!
+        conf_file = tmp_path / 'vpnaas.conf'
+        monkeypatch.setattr(vpn, 'CONF', conf_file)
+        current_routes['v'] = kroutes_initial
+        conf_file.write_text(vpn.render([], [], sites=store.rows('sites'), routes=store.rows('routes')))
+        assert '10.10.9.0/24' not in conf_file.read_text()
+
+        current_routes['v'] = kroutes_hot_nic
+        reloaded = []
+        revoked = []
+        monkeypatch.setattr(vpn, 'reload_config', lambda: reloaded.append(True))
+        monkeypatch.setattr(vpn, 'revoke', lambda kind, ident, **kw: revoked.append((kind, ident)))
+        monkeypatch.setattr(vpn, 'run', lambda args, **kw: '')
+        monkeypatch.setattr(network, 'ensure_public_routing', lambda: {'changed': False})
+        # Avoid touching host /opt/vpnaas/firewall.nft during unit test
+        import subprocess as sp
+        monkeypatch.setattr(sp, 'run', lambda *a, **k: type('R', (), {'returncode': 1})())
+        orig_atomic = vpn.atomic
+        monkeypatch.setattr(vpn, 'atomic', lambda p, txt: orig_atomic(conf_file if p == conf_file else (tmp_path / 'firewall.nft'), txt))
+
+        network.reconcile()
+        assert reloaded == [True]
+        assert ('sites', site_on['id']) in revoked
+        assert ('sites', site_off['id']) not in revoked
+        assert 'local_ts = 172.16.50.0/24,10.10.9.0/24' in conf_file.read_text()
+    finally:
+        if extra_rt:
+            c.delete(f"/api/routes/{extra_rt['id']}")
+        c.delete(f"/api/sites/{site_off['id']}")
+        c.delete(f"/api/sites/{site_on['id']}")

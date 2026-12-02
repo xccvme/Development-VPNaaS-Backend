@@ -63,6 +63,28 @@ ALLOWED_ESP_TOKENS={
 }
 
 
+def discover_private_nic_cidrs():
+    """Return private IPv4 LAN CIDRs currently attached to live non-public, non-virtual NICs."""
+    try:
+        from network import snapshot,public_interface
+        kroutes=snapshot();public=public_interface(kroutes)
+    except Exception:
+        return []
+    from pool import network as pool_network
+    try:pool=pool_network()
+    except Exception:pool=None
+    found=[]
+    for r in kroutes:
+        dev=r.get('dev') or ''
+        if r.get('dst','default')=='default' or r.get('protocol')!='kernel' or 'linkdown' in (r.get('flags') or []):continue
+        if not dev or dev==public or VIRTUAL_DEV.match(dev):continue
+        try:net=ipaddress.IPv4Network(r['dst'])
+        except ValueError:continue
+        if not net.is_private or (pool and net.overlaps(pool)) or str(net) in found:continue
+        found.append(str(net))
+    return found[:16]
+
+
 def default_lan_cidrs():
     """Default grant for a new user that omits allowed_cidrs.
 
@@ -72,28 +94,13 @@ def default_lan_cidrs():
     """
     configured=os.environ.get('VPNAAS_LAN_CIDR','10.10.7.0/24')
     if configured!=LAN_PLACEHOLDER:return [configured]
-    try:
-        from network import snapshot,public_interface
-        routes=snapshot();public=public_interface(routes)
-    except Exception:routes,public=[],None
-    from pool import network as pool_network
-    try:pool=pool_network()
-    except Exception:pool=None
-    found=[]
-    for r in routes:
-        dev=r.get('dev') or ''
-        if r.get('dst','default')=='default' or r.get('protocol')!='kernel' or 'linkdown' in (r.get('flags') or []):continue
-        if not dev or dev==public or VIRTUAL_DEV.match(dev):continue
-        try:net=ipaddress.IPv4Network(r['dst'])
-        except ValueError:continue
-        if not net.is_private or (pool and net.overlaps(pool)) or str(net) in found:continue
-        found.append(str(net))
+    found=discover_private_nic_cidrs()
     if not found:raise HTTPException(422,'allowed_cidrs wajib: belum ada LAN privat terdeteksi di server')
-    return found[:16]
+    return found
 
 
 def vpc_cidrs(routes=None):
-    """Gateway VPC/LAN CIDRs plus enabled local (non-site) static routes."""
+    """Gateway VPC/LAN CIDRs (including hot-attached private NICs under VPNAAS_ROUTE_AUTO=1) plus enabled local static routes."""
     routes=rows('routes') if routes is None else routes
     out=[]
     def add(c):
@@ -102,6 +109,8 @@ def vpc_cidrs(routes=None):
         for c in default_lan_cidrs():add(c)
     except HTTPException:
         pass
+    if os.environ.get('VPNAAS_ROUTE_AUTO')=='1':
+        for c in discover_private_nic_cidrs():add(c)
     for r in routes:
         if r.get('enabled',True) and r.get('site_id') is None and (r.get('gateway') or r.get('interface')):
             add(r.get('destination_cidr'))
