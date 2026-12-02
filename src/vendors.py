@@ -1,14 +1,16 @@
 """Multi-vendor IPsec/IKEv2 S2S configuration generators.
 
-Supports Linux strongSwan (swanctl + Debian/Ubuntu setup script), MikroTik
-RouterOS v7, FortiGate FortiOS, and Cisco IOS-XE for both Multi-Site S2S
-(`/api/sites`) and VPN Hub (`/api/connections` topology=hub).
+Supports Linux strongSwan (swanctl 5.8+/6.x up to 6.1.0, legacy ipsec.conf 5.5+,
+and Debian/Ubuntu setup script), structured Profile JSON for manual/cross-platform
+configuration, Generic text sheet, MikroTik RouterOS v7, FortiGate FortiOS, and
+Cisco IOS-XE for Multi-Site S2S (`/api/sites`) and VPN Hub (`/api/connections`).
 """
 import ipaddress
+import json
 import re
 from store import ts_split
 
-VENDORS = ('generic', 'swanctl', 'script', 'mikrotik', 'fortigate', 'cisco')
+VENDORS = ('swanctl', 'ipsec_conf', 'json', 'generic', 'script', 'mikrotik', 'fortigate', 'cisco')
 MSS = 1300
 
 
@@ -46,16 +48,20 @@ def _hub_ip():
 def filename(label, vendor):
     clean = _clean_label(label)
     ext = {
-        'generic': '.conf',
         'swanctl': '.conf',
+        'ipsec_conf': '.conf',
+        'json': '.json',
+        'generic': '.conf',
         'script': '.sh',
         'mikrotik': '.rsc',
         'fortigate': '.conf',
         'cisco': '.cfg',
     }[vendor]
     prefix = {
+        'swanctl': 'strongSwan-',
+        'ipsec_conf': 'strongSwan-Legacy-',
+        'json': 'VPNaaS-Site-',
         'generic': 'Enterprise-Config-',
-        'swanctl': 'Swanctl-',
         'script': 'Setup-',
         'mikrotik': 'MikroTik-',
         'fortigate': 'FortiGate-',
@@ -64,10 +70,16 @@ def filename(label, vendor):
     return f'{prefix}{clean}{ext}'
 
 
+def _esp_has_pfs(esp_proposals):
+    first = str(esp_proposals or '').split(',')[0].strip().lower()
+    return any(tok in first for tok in ('modp', 'ecp'))
+
+
 def render_generic(site_label, local_id, local_subnets, remote_subnets,
                    auth_method='psk', psk='', nat=True, encap=True, dpd_delay=30,
                    ike_proposals='aes256-sha256-modp2048,aes128-sha256-modp2048',
-                   esp_proposals='aes256-sha256,aes128-sha256', cert_row=None):
+                   esp_proposals='aes256-sha256,aes128-sha256', cert_row=None,
+                   ike_lifetime=86400, esp_lifetime=86400, start_action='none'):
     """Universal Enterprise IPsec/IKEv2 parameter sheet (.conf) for any switch, router, or firewall."""
     hub = _hub_ip()
     locals_ = ts_split(local_subnets)
@@ -115,15 +127,16 @@ def render_generic(site_label, local_id, local_subnets, remote_subnets,
         'encryption         = AES-256-CBC (atau AES-128-CBC sesuai proposal)',
         'integrity_prf      = SHA2-256 (atau SHA2-384 sesuai proposal)',
         'dh_group           = Group 14 / modp2048 (atau modp3072 / ecp384 sesuai proposal)',
-        'keylife            = 28800s',
+        f'keylife            = {ike_lifetime}s',
         f'dpd_delay          = {dpd_delay}s',
         'dpd_action         = restart',
+        f'hub_start_action   = {start_action}',
         '',
         '[PHASE2_IPSEC_ESP]',
         'mode               = tunnel',
         f'esp_proposals      = {esp_proposals}',
-        'pfs                = none (atau sesuai esp_proposals)',
-        'keylife            = 3600s',
+        f'pfs                = {"enabled (sesuai esp_proposals)" if _esp_has_pfs(esp_proposals) else "none (No PFS)"}',
+        f'keylife            = {esp_lifetime}s',
         f'tcp_mss_clamp      = {MSS}',
         '',
         '[TRAFFIC_SELECTORS]',
@@ -150,7 +163,7 @@ def render_generic(site_label, local_id, local_subnets, remote_subnets,
 
 def render_swanctl(conn_name, child_name, site_label, local_id, local_subnets, remote_subnets,
                    auth_method='psk', psk='', encap=True, dpd_delay=30, ike_proposals='aes256-sha256-modp2048',
-                   esp_proposals='aes256-sha256', dynamic_ts=False):
+                   esp_proposals='aes256-sha256', dynamic_ts=False, ike_lifetime=86400, esp_lifetime=86400):
     hub = _hub_ip()
     encap_line = '    encap = yes\n' if encap else ''
     ts_remote = '0.0.0.0/0' if dynamic_ts else remote_subnets
@@ -170,7 +183,12 @@ def render_swanctl(conn_name, child_name, site_label, local_id, local_subnets, r
       id = {hub}
       cacerts = ca.pem
     }}'''
-        secret_block = '# Gunakan sertifikat X.509 dari /api/pki/certs/{id}/bundle (taruh di /etc/swanctl/x509/ & private/)\n'
+        secret_block = (
+            f'# Autentikasi X.509 (PKI): simpan file dari menu Download/PKI ke perangkat Linux:\n'
+            f'#   Root CA    -> /etc/swanctl/x509ca/ca.pem\n'
+            f'#   Site Cert  -> /etc/swanctl/x509/{conn_name}.pem\n'
+            f'#   Site Key   -> /etc/swanctl/private/{conn_name}.key (chmod 600)\n'
+        )
     else:
         local_block = f'''    local {{
       auth = psk
@@ -188,8 +206,15 @@ def render_swanctl(conn_name, child_name, site_label, local_id, local_subnets, r
   }}
 }}
 '''
-    return f'''# VPNaaS IPsec/IKEv2 Site "{site_label}"
-# Simpan sebagai /etc/swanctl/conf.d/{conn_name}.conf (mode 600), lalu: swanctl --load-all
+    return f'''# ==========================================================================
+# VPNaaS Site-to-Site IPsec/IKEv2 Configuration
+# Vendor:   strongSwan (Linux — Debian / Ubuntu / RHEL)
+# Software: strongSwan 5.8+ / 6.x (swanctl / VICI, compatible up to 6.1.0)
+# IKE:      IKEv2 (FIPS 140-2/140-3 aligned)
+# Site:     "{site_label}"
+# Install:  Simpan ke /etc/swanctl/conf.d/{conn_name}.conf (chmod 600)
+#           Lalu jalankan: sudo swanctl --load-all
+# ==========================================================================
 # Subnet lokal (site ini): {local_subnets}
 {ts_note}
 connections {{
@@ -197,6 +222,7 @@ connections {{
     version = 2
     remote_addrs = {hub}
     proposals = {ike_proposals}
+    rekey_time = {ike_lifetime}s
     dpd_delay = {dpd_delay}s
     keyingtries = 0
 {encap_line}{local_block}
@@ -206,6 +232,7 @@ connections {{
         local_ts = {local_subnets}
         remote_ts = {ts_remote}
         esp_proposals = {esp_proposals}
+        rekey_time = {esp_lifetime}s
         start_action = start
         dpd_action = restart
         close_action = start
@@ -217,9 +244,150 @@ connections {{
 {secret_block}'''
 
 
+def render_ipsec_conf(conn_name, site_label, local_id, local_subnets, remote_subnets,
+                      auth_method='psk', psk='', encap=True, dpd_delay=30,
+                      ike_proposals='aes256-sha256-modp2048,aes128-sha256-modp2048',
+                      esp_proposals='aes256-sha256,aes128-sha256', dynamic_ts=False,
+                      ike_lifetime=86400, esp_lifetime=86400):
+    """Legacy strongSwan 5.5.1–5.7.x starter configuration (/etc/ipsec.conf + /etc/ipsec.secrets)."""
+    hub = _hub_ip()
+    ts_remote = '0.0.0.0/0' if dynamic_ts else remote_subnets
+    forceencaps = 'yes' if encap else 'no'
+    if auth_method == 'pubkey':
+        auth_lines = (
+            f'  leftauth=pubkey\n'
+            f'  leftcert={conn_name}.pem\n'
+            f'  rightauth=pubkey\n'
+        )
+        secrets_block = (
+            f'# Simpan Root CA ke /etc/ipsec.d/cacerts/ca.pem, Site Cert ke /etc/ipsec.d/certs/{conn_name}.pem,\n'
+            f'# dan Site Private Key ke /etc/ipsec.d/private/{conn_name}.key (chmod 600).\n'
+            f': RSA {conn_name}.key\n'
+        )
+    else:
+        auth_lines = (
+            f'  leftauth=psk\n'
+            f'  rightauth=psk\n'
+        )
+        secrets_block = f'{local_id} {hub} : PSK "{psk}"\n'
+    return f'''# ==========================================================================
+# VPNaaS Site-to-Site IPsec/IKEv2 Configuration (Legacy Format)
+# Vendor:   strongSwan (Linux — Ubuntu / Debian / CentOS)
+# Software: strongSwan 5.5.1+ (legacy ipsec.conf / starter)
+# IKE:      IKEv2 (FIPS 140-2/140-3 aligned)
+# Site:     "{site_label}"
+# ==========================================================================
+
+# --- 1) Tambahkan ke /etc/ipsec.conf ---
+conn {conn_name}
+  keyexchange=ikev2
+  type=tunnel
+  auto=start
+  left=%defaultroute
+  leftid={local_id}
+  leftsubnet={local_subnets}
+  right={hub}
+  rightid={hub}
+  rightsubnet={ts_remote}
+{auth_lines}  ike={ike_proposals}!
+  esp={esp_proposals}!
+  forceencaps={forceencaps}
+  dpdaction=restart
+  dpddelay={dpd_delay}s
+  keyingtries=%forever
+  ikelifetime={ike_lifetime}s
+  lifetime={esp_lifetime}s
+
+# --- 2) Tambahkan ke /etc/ipsec.secrets (chmod 600) ---
+{secrets_block}
+# --- 3) Terapkan ---
+# sudo ipsec restart && sudo ipsec statusall
+'''
+
+
+def render_json_profile(site, local_id, local_subnets, remote_subnets,
+                        dynamic_ts=True, cert_row=None, ca_pem=''):
+    """Structured S2S Configuration Profile JSON for manual/cross-platform setup."""
+    hub = _hub_ip()
+    locals_ = ts_split(local_subnets)
+    remotes_ = ts_split(remote_subnets)
+    auth = site.get('auth_method', 'psk')
+    ike_p = [x.strip() for x in str(site.get('ike_proposals', 'aes256-sha256-modp2048,aes128-sha256-modp2048')).split(',') if x.strip()]
+    esp_p = [x.strip() for x in str(site.get('esp_proposals', 'aes256-sha256,aes128-sha256')).split(',') if x.strip()]
+
+    auth_block = {'method': auth}
+    if auth == 'pubkey':
+        auth_block.update({
+            'certificate_id': site.get('cert_id'),
+            'certificate_name': (cert_row or {}).get('name', site['name']),
+            'certificate_san': (cert_row or {}).get('san', local_id),
+            'certificate_serial': (cert_row or {}).get('serial', ''),
+            'site_certificate': (cert_row or {}).get('cert_pem', ''),
+        })
+    else:
+        auth_block['psk'] = site.get('psk', '')
+    if ca_pem:
+        auth_block['ca_certificate'] = ca_pem
+
+    doc = {
+        'schema': 'vpnaas-s2s-profile/v1',
+        'site_id': site.get('id'),
+        'site_name': site['name'],
+        'protocol': 'IPsec/IKEv2',
+        'ike_version': 'ikev2',
+        'fips_compliant': True,
+        'gateway': {
+            'remote_address': hub,
+            'remote_id': hub,
+            'udp_ports': [500, 4500],
+            'force_udp_encap': bool(site.get('encap', True)),
+            'start_action': site.get('start_action', 'none'),
+        },
+        'local': {
+            'ike_id': local_id,
+            'address': site.get('address', '%any'),
+            'subnets': locals_,
+            'nat_masquerade': bool(site.get('nat', True)),
+        },
+        'remote': {
+            'subnets': remotes_,
+            'local_ts_override': bool(site.get('local_ts')),
+            'zero_touch_narrowing': bool(dynamic_ts),
+        },
+        'auth': auth_block,
+        'phase1_ikev2': {
+            'ike_version': 2,
+            'proposals': ike_p,
+            'keylife_sec': int(site.get('ike_lifetime', 86400)),
+            'dpd_delay_sec': int(site.get('dpd_delay', 30)),
+            'dpd_action': 'restart',
+        },
+        'phase2_esp': {
+            'mode': 'tunnel',
+            'proposals': esp_p,
+            'pfs': 'enabled' if _esp_has_pfs(','.join(esp_p)) else 'none',
+            'keylife_sec': int(site.get('esp_lifetime', 86400)),
+            'tcp_mss_clamp': MSS,
+        },
+        'nat_bypass_rules': [
+            {'source': l_sub, 'destination': r_sub}
+            for l_sub in locals_ for r_sub in remotes_
+        ],
+        'recommended_strongswan': {
+            'vendor': 'strongSwan',
+            'platform': 'Linux',
+            'software': 'strongSwan 5.8+ / 6.x (compatible up to 6.1.0)',
+            'ike_version': 'ikev2',
+            'config_format': 'swanctl',
+        },
+    }
+    return json.dumps(doc, indent=2) + '\n'
+
+
 def render_script(site_id, conn_name, child_name, site_label, local_id, local_subnets, remote_subnets,
                   auth_method='psk', psk='', nat=True, encap=True, dpd_delay=30,
-                  ike_proposals='aes256-sha256-modp2048', esp_proposals='aes256-sha256', dynamic_ts=False):
+                  ike_proposals='aes256-sha256-modp2048', esp_proposals='aes256-sha256', dynamic_ts=False,
+                  ike_lifetime=86400, esp_lifetime=86400):
     hub = _hub_ip()
     table = f'vpnaas_site_{site_id}'
     unit = f'vpnaas-site-{site_id}'
@@ -231,6 +399,7 @@ def render_script(site_id, conn_name, child_name, site_label, local_id, local_su
         conn_name, child_name, site_label, local_id, local_subnets, remote_subnets,
         auth_method=auth_method, psk=psk, encap=encap, dpd_delay=dpd_delay,
         ike_proposals=ike_proposals, esp_proposals=esp_proposals, dynamic_ts=dynamic_ts,
+        ike_lifetime=ike_lifetime, esp_lifetime=esp_lifetime,
     )
     script_name = filename(site_label, 'script')
     if dynamic_ts:
@@ -470,7 +639,8 @@ def _parse_esp_proposal(esp_proposals):
 def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
                     auth_method='psk', psk='', dpd_delay=30, nat=True,
                     ike_proposals='aes256-sha256-modp2048,aes128-sha256-modp2048',
-                    esp_proposals='aes256-sha256,aes128-sha256'):
+                    esp_proposals='aes256-sha256,aes128-sha256',
+                    ike_lifetime=86400, esp_lifetime=86400):
     """MikroTik RouterOS v7 IPsec/IKEv2 configuration script."""
     hub = _hub_ip()
     name = 'vpnaas-' + _slug_id(site_label)
@@ -479,6 +649,7 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
     ike = _parse_ike_proposal(ike_proposals)
     esp = _parse_esp_proposal(esp_proposals)
     id_prefix = 'user-fqdn' if '@' in local_id else 'fqdn'
+    mt_psk = str(psk).replace('$', r'\$')
 
     if auth_method == 'pubkey':
         identity_line = (
@@ -492,7 +663,7 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
     else:
         identity_line = (
             f'/ip ipsec identity add peer="{name}" auth-method=pre-shared-key '
-            f'secret="{psk}" my-id="{id_prefix}:{local_id}" remote-id="address:{hub}" '
+            f'secret="{mt_psk}" my-id="{id_prefix}:{local_id}" remote-id="address:{hub}" '
             f'generate-policy=no'
         )
 
@@ -501,8 +672,8 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
         f'# Hub Gateway: {hub} | Local: {local_subnets} | Remote: {remote_subnets}',
         f'# RAHASIA: jaga file ini privat (berisi kredensial IPsec).',
         '',
-        f'/ip ipsec profile add name="{name}-prof" hash-algorithm={ike["mt_hash"]} enc-algorithm={ike["mt_enc"]} dh-group={ike["mt_dh"]} dpd-interval={dpd_delay}s dpd-maximum-failures=5 nat-traversal=yes',
-        f'/ip ipsec proposal add name="{name}-prop" {esp["mt_esp"]} pfs-group=none',
+        f'/ip ipsec profile add name="{name}-prof" hash-algorithm={ike["mt_hash"]} enc-algorithm={ike["mt_enc"]} dh-group={ike["mt_dh"]} lifetime={ike_lifetime}s dpd-interval={dpd_delay}s dpd-maximum-failures=5 nat-traversal=yes',
+        f'/ip ipsec proposal add name="{name}-prop" {esp["mt_esp"]} lifetime={esp_lifetime}s pfs-group=none',
         f'/ip ipsec peer add name="{name}" address={hub}/32 profile="{name}-prof" exchange-mode=ike2 send-initial-contact=yes',
         identity_line,
         '',
@@ -551,7 +722,8 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
 def render_fortigate(site_label, local_id, local_subnets, remote_subnets,
                      auth_method='psk', psk='', dpd_delay=30,
                      ike_proposals='aes256-sha256-modp2048,aes128-sha256-modp2048',
-                     esp_proposals='aes256-sha256,aes128-sha256'):
+                     esp_proposals='aes256-sha256,aes128-sha256',
+                     encap=True, ike_lifetime=86400, esp_lifetime=86400):
     """FortiGate FortiOS CLI configuration (IKEv2 route-based phase1/phase2)."""
     hub = _hub_ip()
     name = ('vpn_' + _slug_id(site_label))[:15]
@@ -579,12 +751,12 @@ def render_fortigate(site_label, local_id, local_subnets, remote_subnets,
         f'    edit "{name}"',
         '        set interface "wan1"',
         '        set ike-version 2',
-        '        set keylife 28800',
+        f'        set keylife {ike_lifetime}',
         '        set peertype any',
         '        set net-device disable',
         f'        set proposal {ike["fg_proposal"]}',
         f'        set dhgrp {ike["fg_dh"]}',
-        '        set nattraversal forced',
+        f'        set nattraversal {"forced" if encap else "enable"}',
         f'        set dpd on-idle',
         f'        set dpd-retryinterval {dpd_delay}',
         f'        set localid "{local_id}"',
@@ -605,6 +777,7 @@ def render_fortigate(site_label, local_id, local_subnets, remote_subnets,
                 f'        set phase1name "{name}"',
                 f'        set proposal {esp["fg_proposal"]}',
                 '        set pfs disable',
+                f'        set keylifeseconds {esp_lifetime}',
                 '        set auto-negotiate enable',
                 f'        set src-subnet {l_ip} {l_mask}',
                 f'        set dst-subnet {r_ip} {r_mask}',
@@ -710,13 +883,13 @@ def render_cisco(site_label, local_id, local_subnets, remote_subnets,
     return '\n'.join(lines) + '\n'
 
 
-def generate_for_site(site, local_ts_on_hub, vendor='swanctl', routes=None, dynamic_ts=True, cert_row=None):
+def generate_for_site(site, local_ts_on_hub, vendor='swanctl', routes=None, dynamic_ts=True, cert_row=None, ca_pem=''):
     """Generate vendor configuration for a Multi-Site S2S resource.
 
-    For Linux strongSwan (`swanctl`/`script`), dynamic_ts=True (default) uses
-    RFC 7296 IKEv2 Traffic Selector Narrowing (spoke proposes 0.0.0.0/0, Hub
-    strictly narrows to VPC + peered sites + C2S pool) so adding Site-B..N or
-    C2S access later works zero-touch without re-running config on Site-A.
+    Default vendor is Linux strongSwan (`swanctl`, compatible with strongSwan 5.8+ / 6.x
+    up to 6.1.0) using RFC 7296 IKEv2 Traffic Selector Narrowing (`dynamic_ts=True`).
+    Also supports `ipsec_conf` (legacy strongSwan 5.5+), `json` (universal structured profile),
+    and `generic` / `script` / `mikrotik` / `fortigate` / `cisco`.
     """
     from store import site_effective_subnets
     conn_name = f"vpnaas-site-{site['id']}"
@@ -727,11 +900,43 @@ def generate_for_site(site, local_ts_on_hub, vendor='swanctl', routes=None, dyna
     auth = site.get('auth_method', 'psk')
     psk = site.get('psk', '')
     dpd = site.get('dpd_delay', 30)
+    ike_lt = int(site.get('ike_lifetime', 86400))
+    esp_lt = int(site.get('esp_lifetime', 86400))
+    start_act = site.get('start_action', 'none')
     ike_p = site.get('ike_proposals', 'aes256-sha256-modp2048,aes128-sha256-modp2048')
     esp_p = site.get('esp_proposals', 'aes256-sha256,aes128-sha256')
+    # When custom local_ts (Proxy ID) is set on Hub, emit exact traffic selectors instead of 0.0.0.0/0 narrowing.
+    use_dynamic = bool(dynamic_ts) and not bool(site.get('local_ts'))
     # For X.509 pubkey auth, Hub expects peer identity matching cert SAN (vpn.py::_site_block).
     local_id = ((cert_row or {}).get('san') or site['ike_id']) if auth == 'pubkey' else site['ike_id']
-    if vendor == 'generic':
+    if vendor == 'swanctl':
+        text = render_swanctl(
+            conn_name, child_name, site['name'], local_id,
+            local_subnets, remote_subnets, auth_method=auth, psk=psk,
+            encap=site.get('encap', True), dpd_delay=dpd,
+            ike_proposals=ike_p,
+            esp_proposals=esp_p,
+            dynamic_ts=use_dynamic,
+            ike_lifetime=ike_lt,
+            esp_lifetime=esp_lt,
+        )
+    elif vendor == 'ipsec_conf':
+        text = render_ipsec_conf(
+            conn_name, site['name'], local_id,
+            local_subnets, remote_subnets, auth_method=auth, psk=psk,
+            encap=site.get('encap', True), dpd_delay=dpd,
+            ike_proposals=ike_p,
+            esp_proposals=esp_p,
+            dynamic_ts=use_dynamic,
+            ike_lifetime=ike_lt,
+            esp_lifetime=esp_lt,
+        )
+    elif vendor == 'json':
+        text = render_json_profile(
+            site, local_id, local_subnets, remote_subnets,
+            dynamic_ts=use_dynamic, cert_row=cert_row, ca_pem=ca_pem,
+        )
+    elif vendor == 'generic':
         text = render_generic(
             site['name'], local_id, local_subnets, remote_subnets,
             auth_method=auth, psk=psk, nat=site.get('nat', True),
@@ -739,36 +944,34 @@ def generate_for_site(site, local_ts_on_hub, vendor='swanctl', routes=None, dyna
             ike_proposals=ike_p,
             esp_proposals=esp_p,
             cert_row=cert_row,
-        )
-    elif vendor == 'swanctl':
-        text = render_swanctl(
-            conn_name, child_name, site['name'], local_id,
-            local_subnets, remote_subnets, auth_method=auth, psk=psk,
-            encap=site.get('encap', True), dpd_delay=dpd,
-            ike_proposals=site.get('ike_proposals', 'aes256-sha256-modp2048'),
-            esp_proposals=site.get('esp_proposals', 'aes256-sha256'),
-            dynamic_ts=dynamic_ts,
+            ike_lifetime=ike_lt,
+            esp_lifetime=esp_lt,
+            start_action=start_act,
         )
     elif vendor == 'script':
         text = render_script(
             site['id'], conn_name, child_name, site['name'], local_id,
             local_subnets, remote_subnets, auth_method=auth, psk=psk,
             nat=site.get('nat', True), encap=site.get('encap', True), dpd_delay=dpd,
-            ike_proposals=site.get('ike_proposals', 'aes256-sha256-modp2048'),
-            esp_proposals=site.get('esp_proposals', 'aes256-sha256'),
-            dynamic_ts=dynamic_ts,
+            ike_proposals=ike_p,
+            esp_proposals=esp_p,
+            dynamic_ts=use_dynamic,
+            ike_lifetime=ike_lt,
+            esp_lifetime=esp_lt,
         )
     elif vendor == 'mikrotik':
         text = render_mikrotik(
             site['name'], local_id, local_subnets, remote_subnets,
             auth_method=auth, psk=psk, dpd_delay=dpd, nat=site.get('nat', True),
             ike_proposals=ike_p, esp_proposals=esp_p,
+            ike_lifetime=ike_lt, esp_lifetime=esp_lt,
         )
     elif vendor == 'fortigate':
         text = render_fortigate(
             site['name'], local_id, local_subnets, remote_subnets,
             auth_method=auth, psk=psk, dpd_delay=dpd,
             ike_proposals=ike_p, esp_proposals=esp_p,
+            encap=site.get('encap', True), ike_lifetime=ike_lt, esp_lifetime=esp_lt,
         )
     elif vendor == 'cisco':
         text = render_cisco(

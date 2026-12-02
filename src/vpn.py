@@ -7,7 +7,9 @@ import subprocess
 import tempfile
 from fastapi import HTTPException
 from store import (
+    DEFAULT_ESP_LIFETIME,
     DEFAULT_ESP_PROPOSALS,
+    DEFAULT_IKE_LIFETIME,
     DEFAULT_IKE_PROPOSALS,
     LAN_PLACEHOLDER,
     effective_user_cidrs,
@@ -174,8 +176,11 @@ def _sites_are_peered(site_a, site_b):
 
 def site_local_ts(site, sites=None, users=None, groups=None, policies=None, routes=None):
     """Compute Hub's local_ts for a Multi-Site S2S peer:
+    explicit site['local_ts'] override (enterprise Proxy ID) if set, else
     VPC/LAN + local static routes (if allow_vpc) + peered or policy-allowed peer sites + C2S pool (if any C2S user can reach this site).
     """
+    if site.get('local_ts'):
+        return site['local_ts']
     from pool import network as pool_network
     sites = sites or []
     users = users or []
@@ -245,6 +250,11 @@ def _site_block(site, local_ts, certs_by_id, remote_ts=None):
     child = f'site-n-{i}-net'
     encap_line = ' encap = yes\n' if site.get('encap', True) else ''
     dpd = site.get('dpd_delay', 30)
+    ike_lt = site.get('ike_lifetime', DEFAULT_IKE_LIFETIME)
+    esp_lt = site.get('esp_lifetime', DEFAULT_ESP_LIFETIME)
+    start_act = site.get('start_action', 'none')
+    dpd_act = 'restart' if start_act in ('start', 'trap') else 'clear'
+    close_line = '\n close_action = start' if start_act == 'start' else ''
     ike_p = site.get('ike_proposals', DEFAULT_IKE_PROPOSALS)
     esp_p = site.get('esp_proposals', DEFAULT_ESP_PROPOSALS)
     if site.get('auth_method', 'psk') == 'pubkey':
@@ -260,6 +270,7 @@ def _site_block(site, local_ts, certs_by_id, remote_ts=None):
  local_addrs = {bind}
  remote_addrs = {site['address']}
  proposals = {ike_p}
+ rekey_time = {ike_lt}s
  unique = replace
 {encap_line} dpd_delay = {dpd}s
 {local_auth}
@@ -268,8 +279,9 @@ def _site_block(site, local_ts, certs_by_id, remote_ts=None):
  local_ts = {local_ts}
  remote_ts = {remote_ts or site['subnets']}
  esp_proposals = {esp_p}
- start_action = none
- dpd_action = clear
+ rekey_time = {esp_lt}s
+ start_action = {start_act}
+ dpd_action = {dpd_act}{close_line}
  }} }}
 }}'''
 
@@ -587,14 +599,14 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
         if not s.get('enabled', True):
             continue
         s_nets = site_effective_subnets(s, routes)
-        if s.get('allow_vpc', True):
-            for local_net in vpc_and_routes:
-                for sub in s_nets:
-                    for src, dst, match in ((sub, local_net, 'meta'), (local_net, sub, 'rt')):
-                        key = (src, dst, match)
-                        if key not in mss_seen:
-                            mss_seen.add(key)
-                            lines.append(f'ip saddr {src} ip daddr {dst} {match} ipsec exists tcp flags & (syn|rst) == syn tcp option maxseg size > {FULL_MSS} tcp option maxseg size set {FULL_MSS}')
+        s_local_nets = ts_split(s['local_ts']) if s.get('local_ts') else (vpc_and_routes if s.get('allow_vpc', True) else [])
+        for local_net in s_local_nets:
+            for sub in s_nets:
+                for src, dst, match in ((sub, local_net, 'meta'), (local_net, sub, 'rt')):
+                    key = (src, dst, match)
+                    if key not in mss_seen:
+                        mss_seen.add(key)
+                        lines.append(f'ip saddr {src} ip daddr {dst} {match} ipsec exists tcp flags & (syn|rst) == syn tcp option maxseg size > {FULL_MSS} tcp option maxseg size set {FULL_MSS}')
         for other in sites:
             if other['id'] <= s['id'] or not other.get('enabled', True):
                 continue
@@ -645,13 +657,14 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
             lines.append(f'ip saddr {remote} ip daddr {local} meta ipsec exists accept')
             lines.append(f'ip saddr {local} ip daddr {remote} rt ipsec exists accept')
 
-    # Multi-Site S2S <-> VPC/local static routes (if allow_vpc=True) and explicitly peered sites (peer_sites). Non-peered sites stay DEFAULT DENY.
+    # Multi-Site S2S <-> VPC/local static routes (or explicit local_ts Proxy ID when allow_vpc=True) and explicitly peered sites (peer_sites). Non-peered sites stay DEFAULT DENY.
     for s in sites:
         if not s.get('enabled', True):
             continue
         s_nets = site_effective_subnets(s, routes)
         if s.get('allow_vpc', True):
-            for local_net in vpc_and_routes:
+            s_local_nets = ts_split(s['local_ts']) if s.get('local_ts') else vpc_and_routes
+            for local_net in s_local_nets:
                 for sub in s_nets:
                     lines.append(f'ip saddr {sub} ip daddr {local_net} meta ipsec exists accept')
                     lines.append(f'ip saddr {local_net} ip daddr {sub} rt ipsec exists accept')

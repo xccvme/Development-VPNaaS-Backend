@@ -35,6 +35,9 @@ DESC_RE=re.compile(r'^[A-Za-z0-9 _.@:()/,+-]{0,256}$')
 
 DEFAULT_IKE_PROPOSALS='aes256-sha256-modp2048,aes128-sha256-modp2048'
 DEFAULT_ESP_PROPOSALS='aes256-sha256,aes128-sha256'
+DEFAULT_IKE_LIFETIME=86400
+DEFAULT_ESP_LIFETIME=86400
+START_ACTIONS=('none','trap','start')
 ALLOWED_IKE_TOKENS={
     'aes256-sha256-modp2048',
     'aes128-sha256-modp2048',
@@ -434,7 +437,7 @@ SITES=('site_a','site_b')
 DIRECT_FIELDS={'name','remote_address','remote_id','local_ts','remote_ts','psk','enabled','topology'}
 HUB_FIELDS={'name','enabled','topology','site_a','site_b'}
 SITE_FIELDS={'name','address','id','psk','subnets','nat'}
-MULTI_SITE_FIELDS={'name','address','ike_id','auth_method','psk','cert_id','subnets','nat','dpd_delay','encap','ike_proposals','esp_proposals','allow_vpc','peer_sites','description','enabled'}
+MULTI_SITE_FIELDS={'name','address','ike_id','auth_method','psk','cert_id','subnets','local_ts','nat','dpd_delay','encap','start_action','ike_lifetime','esp_lifetime','ike_proposals','esp_proposals','allow_vpc','peer_sites','description','enabled'}
 GROUP_FIELDS={'name','description','allowed_cidrs','allowed_sites','traffic_mode','max_sessions','enabled'}
 ROUTE_FIELDS={'name','destination_cidr','gateway','interface','metric','site_id','description','enabled'}
 POLICY_FIELDS={'name','source_cidr','destination_cidr','protocol','enabled','action','ports','priority','source_type','source_ref','destination_type','destination_ref','description'}
@@ -442,7 +445,9 @@ USER_FIELDS={'username','password','enabled','allowed_cidrs','traffic_mode','max
 
 HOSTNAME=re.compile(r'(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*')
 SITE_NAME=re.compile(r'[A-Za-z0-9 _.@:()-]{1,64}')
-HUB_PSK=re.compile(r'[A-Za-z0-9_@.!+,:/=-]{16,128}')
+# Enterprise PSK (12-128 chars): supports Telco/Palo Alto/Cisco/FortiGate symbols (* # & $ % ^ ~ ! @ + , : / = _ -)
+# while strictly rejecting quotes, backslash, braces, semicolon, backtick, question mark, and whitespace.
+HUB_PSK=re.compile(r'[A-Za-z0-9_@.!+,:/=*#&$%^~-]{12,128}')
 
 
 def topology_of(body,old):
@@ -533,7 +538,7 @@ def validate_hub(body,old):
     return data
 
 
-def validate_site(body,old):
+def validate_site(body,old,inline_cert_pending=False):
     if not isinstance(body,dict):raise HTTPException(422,'Invalid request')
     if set(body)-MULTI_SITE_FIELDS:raise HTTPException(422,'Unknown fields')
     data={k:v for k,v in old.items() if k!='id'}
@@ -553,24 +558,38 @@ def validate_site(body,old):
     if data['auth_method']=='psk':
         if 'psk' not in data:data['psk']=secrets.token_urlsafe(24)
         if not isinstance(data['psk'],str) or not HUB_PSK.fullmatch(data['psk']):
-            raise HTTPException(422,'psk minimal 16 karakter aman')
+            raise HTTPException(422,'psk harus 12-128 karakter aman (tanpa spasi, kutip, backslash, atau kurung kurawal)')
         data.pop('cert_id',None)
     else:
-        if 'cert_id' not in data or data['cert_id'] is None:
-            raise HTTPException(422,'cert_id wajib untuk auth_method pubkey')
-        allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
-        data['cert_id']=_check_cert(data['cert_id'],'site',allow_revoked=allow_rev)
+        if not inline_cert_pending:
+            if 'cert_id' not in data or data['cert_id'] is None:
+                raise HTTPException(422,'cert_id wajib untuk auth_method pubkey')
+            allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
+            data['cert_id']=_check_cert(data['cert_id'],'site',allow_revoked=allow_rev)
         data.pop('psk',None)
     if 'subnets' not in data:raise HTTPException(422,'subnets wajib')
     try:nets=ts_list(data['subnets'],max_items=MAX_SITE_TS,allow_list=True)
     except (ValueError,TypeError):raise HTTPException(422,f'subnets: 1-{MAX_SITE_TS} CIDR IPv4, tanpa /0')
     data['subnets']=','.join(nets)
+    raw_local_ts=data.get('local_ts')
+    if raw_local_ts in (None,'',[]):
+        data['local_ts']=''
+        local_nets=[]
+    else:
+        try:local_nets=ts_list(raw_local_ts,max_items=MAX_SITE_TS,allow_list=True)
+        except (ValueError,TypeError):raise HTTPException(422,f'local_ts: 1-{MAX_SITE_TS} CIDR IPv4, tanpa /0')
+        data['local_ts']=','.join(local_nets)
     data.setdefault('nat',True)
     if type(data['nat']) is not bool:raise HTTPException(422,'nat harus boolean')
     data.setdefault('encap',True)
     if type(data['encap']) is not bool:raise HTTPException(422,'encap harus boolean')
     data.setdefault('allow_vpc',True)
     if type(data['allow_vpc']) is not bool:raise HTTPException(422,'allow_vpc harus boolean')
+    data.setdefault('start_action','none')
+    if data['start_action'] not in START_ACTIONS:
+        raise HTTPException(422,'start_action harus none, trap, atau start')
+    if data['address']=='%any' and data['start_action']!='none':
+        raise HTTPException(422,'start_action start/trap memerlukan Peer IP/hostname statis (bukan %any)')
     peer_sites=_check_id_list(data.get('peer_sites',[]),'sites','peer_sites')
     if old.get('id') and old['id'] in peer_sites:
         raise HTTPException(422,'peer_sites tidak boleh menunjuk ke site ini sendiri')
@@ -578,6 +597,12 @@ def validate_site(body,old):
     data.setdefault('dpd_delay',30)
     if type(data['dpd_delay']) is not int or not 10<=data['dpd_delay']<=300:
         raise HTTPException(422,'dpd_delay harus integer 10..300 detik')
+    data.setdefault('ike_lifetime',DEFAULT_IKE_LIFETIME)
+    if type(data['ike_lifetime']) is not int or not 1800<=data['ike_lifetime']<=86400:
+        raise HTTPException(422,'ike_lifetime harus integer 1800..86400 detik (FIPS max 24 jam)')
+    data.setdefault('esp_lifetime',DEFAULT_ESP_LIFETIME)
+    if type(data['esp_lifetime']) is not int or not 900<=data['esp_lifetime']<=86400:
+        raise HTTPException(422,'esp_lifetime harus integer 900..86400 detik (FIPS max 24 jam)')
     data['ike_proposals']=_validate_proposals(data.get('ike_proposals',DEFAULT_IKE_PROPOSALS),ALLOWED_IKE_TOKENS,'ike_proposals')
     data['esp_proposals']=_validate_proposals(data.get('esp_proposals',DEFAULT_ESP_PROPOSALS),ALLOWED_ESP_TOKENS,'esp_proposals')
     desc=data.get('description','')
@@ -586,6 +611,10 @@ def validate_site(body,old):
     data['description']=desc
 
     my_nets=[ipaddress.IPv4Network(x) for x in nets]
+    if local_nets:
+        my_local_nets=[ipaddress.IPv4Network(x) for x in local_nets]
+        if any(a.overlaps(b) for a in my_local_nets for b in my_nets):
+            raise HTTPException(422,'local_ts tidak boleh overlap dengan subnets remote site')
     from pool import network as pool_network
     try:pool=pool_network()
     except Exception:pool=None
@@ -597,11 +626,11 @@ def validate_site(body,old):
         other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,all_routes)]
         if any(a.overlaps(b) for a in my_nets for b in other_nets):
             raise HTTPException(422,f"subnets overlap dengan site '{other['name']}'")
+    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('sites')):
+        raise HTTPException(409,'Name already exists')
     taken=_all_taken_ike_ids('sites',old.get('id'))
     if data['ike_id'] in taken or data['ike_id']==os.environ.get('VPNAAS_PUBLIC_IP','203.0.113.10'):
         raise HTTPException(422,'ike_id harus unik di semua site/koneksi dan berbeda dari ID hub')
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('sites')):
-        raise HTTPException(409,'Name already exists')
     return data
 
 
@@ -820,10 +849,10 @@ def detach_site_peers(site_id):
     return sync_site_peers(site_id, [])
 
 
-def validate(kind,body,old=None):
+def validate(kind,body,old=None,inline_cert_pending=False):
     old=old or {}
     if not isinstance(body,dict):raise HTTPException(422,'Invalid request')
-    if kind=='sites':return validate_site(body,old)
+    if kind=='sites':return validate_site(body,old,inline_cert_pending=inline_cert_pending)
     if kind=='groups':return validate_group(body,old)
     if kind=='routes':return validate_route(body,old)
     if kind=='policies':return validate_policy(body,old)
@@ -864,10 +893,11 @@ def validate(kind,body,old=None):
                 data['password']=credential(data['password'])
             else:
                 if data.get('password'):data['password']=credential(data['password'])
-                if 'cert_id' not in data or data['cert_id'] is None:
-                    raise HTTPException(422,'cert_id wajib untuk autentikasi sertifikat (pubkey/eap-tls)')
-                allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
-                data['cert_id']=_check_cert(data['cert_id'],'user',allow_revoked=allow_rev)
+                if not inline_cert_pending:
+                    if 'cert_id' not in data or data['cert_id'] is None:
+                        raise HTTPException(422,'cert_id wajib untuk autentikasi sertifikat (pubkey/eap-tls)')
+                    allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
+                    data['cert_id']=_check_cert(data['cert_id'],'user',allow_revoked=allow_rev)
             data['groups']=_check_id_list(data.get('groups',[]),'groups','groups')
             data['allowed_sites']=_check_id_list(data.get('allowed_sites',[]),'sites','allowed_sites')
             data.setdefault('allow_vpc',False)

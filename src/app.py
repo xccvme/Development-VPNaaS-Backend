@@ -157,6 +157,10 @@ def with_site_runtime(result):
         st = rt_all.get(s['id']) or site_runtime([s])[s['id']]
         out.append(dict(
             s,
+            local_ts=s.get('local_ts', ''),
+            start_action=s.get('start_action', 'none'),
+            ike_lifetime=s.get('ike_lifetime', 86400),
+            esp_lifetime=s.get('esp_lifetime', 86400),
             subnets_list=ts_split(s.get('subnets', '')),
             effective_subnets=eff_subs,
             hub_local_ts=lts,
@@ -248,6 +252,84 @@ def _revoke_changed_sites(before_ts, after_ts, already_revoked=None):
             revoked.add(sid)
 
 
+def _prepare_inline_cert(kind: str, body: dict, previous: dict = None):
+    """Validate optional atomic inline `create_cert` spec on sites/users POST/PUT."""
+    if not isinstance(body, dict) or 'create_cert' not in body or body['create_cert'] is None:
+        return body, None
+    if kind not in ('sites', 'users'):
+        raise HTTPException(422, 'Unknown fields')
+    spec = body['create_cert']
+    if not isinstance(spec, dict):
+        raise HTTPException(422, 'create_cert harus berupa object JSON')
+    if set(spec) - {'name', 'san', 'validity_days', 'no_expiration'}:
+        raise HTTPException(422, 'Unknown fields in create_cert')
+    clean = {k: v for k, v in body.items() if k != 'create_cert'}
+    if clean.get('cert_id') is not None:
+        raise HTTPException(422, 'Jangan isi cert_id dan create_cert secara bersamaan')
+    effective_auth = clean.get('auth_method') or (previous or {}).get('auth_method') or (
+        'psk' if kind == 'sites' else 'eap-mschapv2'
+    )
+    allowed_auth = ('pubkey',) if kind == 'sites' else ('pubkey', 'eap-tls')
+    if effective_auth not in allowed_auth:
+        raise HTTPException(422, f'create_cert hanya berlaku untuk auth_method {"/".join(allowed_auth)}')
+    from store import safe
+    base_name = (
+        clean.get('name') or (previous or {}).get('name')
+        if kind == 'sites' else
+        clean.get('username') or (previous or {}).get('username')
+    )
+    raw_cname = spec.get('name') or (f'{base_name}-cert' if base_name else '')
+    try:
+        cname = safe(raw_cname)
+    except ValueError:
+        raise HTTPException(422, 'create_cert.name wajib (A-Z a-z 0-9 _ @ . : -)')
+    raw_san = spec.get('san') or (f'{base_name}@vpnaas' if base_name else f'{cname}@vpnaas')
+    try:
+        csan = safe(raw_san)
+    except ValueError:
+        raise HTTPException(422, 'create_cert.san tidak valid')
+    no_exp = spec.get('no_expiration', False)
+    if type(no_exp) is not bool:
+        raise HTTPException(422, 'create_cert.no_expiration harus boolean')
+    validity_days = None if no_exp else spec.get('validity_days', 365)
+    if not no_exp and validity_days not in (None, 0):
+        if type(validity_days) is not int or not 1 <= validity_days <= 3650:
+            raise HTTPException(422, 'create_cert.validity_days harus integer 1..3650 (atau set no_expiration=true)')
+    return clean, {
+        'name': cname,
+        'san': csan,
+        'target_type': 'site' if kind == 'sites' else 'user',
+        'validity_days': validity_days,
+        'no_expiration': no_exp,
+    }
+
+
+def _insert_inline_cert(cert_spec: dict) -> int:
+    """Issue and insert a leaf X.509 cert inside an active DB transaction."""
+    import pki
+    cert_pem, key_pem, meta = pki.issue_leaf_cert(
+        cert_spec['name'],
+        cert_spec['san'],
+        target_type=cert_spec['target_type'],
+        validity_days=cert_spec['validity_days'],
+        no_expiration=cert_spec['no_expiration'],
+    )
+    record = {
+        'name': cert_spec['name'],
+        'san': cert_spec['san'],
+        'target_type': cert_spec['target_type'],
+        'revoked': False,
+        'revoked_at': None,
+        'cert_pem': cert_pem,
+        'private_key_pem': key_pem,
+        **meta,
+    }
+    cur = db.execute('INSERT INTO objects(kind,body) VALUES(?,?)', ('certs', json.dumps(record)))
+    cid = cur.lastrowid
+    audit('issue', 'certs', cid)
+    return cid
+
+
 def register(kind):
     def listing():
         with lock:
@@ -278,8 +360,11 @@ def register(kind):
     def create(body: dict):
         with lock:
             before_ts = _snapshot_site_ts()
-            data = validate(kind, body)
+            clean_body, cert_spec = _prepare_inline_cert(kind, body)
+            data = validate(kind, clean_body, inline_cert_pending=bool(cert_spec))
             try:
+                if cert_spec:
+                    data['cert_id'] = _insert_inline_cert(cert_spec)
                 cur = db.execute('INSERT INTO objects(kind,body) VALUES(?,?)', (kind, json.dumps(data)))
                 ident = cur.lastrowid
                 changed_peers = []
@@ -324,8 +409,11 @@ def register(kind):
         with lock:
             before_ts = _snapshot_site_ts()
             previous = get(kind, ident)
-            data = validate(kind, body, previous)
+            clean_body, cert_spec = _prepare_inline_cert(kind, body, previous)
+            data = validate(kind, clean_body, previous, inline_cert_pending=bool(cert_spec))
             try:
+                if cert_spec:
+                    data['cert_id'] = _insert_inline_cert(cert_spec)
                 db.execute('UPDATE objects SET body=? WHERE id=?', (json.dumps(data), ident))
                 changed_peers = []
                 if kind == 'sites':
@@ -559,7 +647,8 @@ def gateway_metadata():
             'static_routing': True,
             'granular_acl_ports_deny': True,
             'pki_crl': True,
-            'vendor_configs': ['generic', 'swanctl', 'script', 'mikrotik', 'fortigate', 'cisco'],
+            'inline_pki_creation': True,
+            'vendor_configs': ['swanctl', 'ipsec_conf', 'json', 'generic', 'script', 'mikrotik', 'fortigate', 'cisco'],
             'client_profiles': ['json', 'mobileconfig', 'sswan', 'windows', 'manual'],
             'token_rbac': True,
             'openvpn': False,
@@ -744,10 +833,11 @@ def user_disconnect_session(ident: int, ike_id: str):
 @app.get('/api/sites/{ident}/config', dependencies=[Depends(require_operator)])
 def site_n_config(
     ident: int,
-    vendor: Literal['generic', 'swanctl', 'script', 'mikrotik', 'fortigate', 'cisco'] = 'swanctl',
+    vendor: Literal['swanctl', 'ipsec_conf', 'json', 'generic', 'script', 'mikrotik', 'fortigate', 'cisco'] = 'swanctl',
     dynamic_ts: bool = Query(default=True),
 ):
     from vpn import site_local_ts
+    import pki
     import vendors
 
     with lock:
@@ -759,7 +849,16 @@ def site_n_config(
         all_routes = rows('routes')
         cert_row = get('certs', s['cert_id']) if s.get('cert_id') else None
     local_ts = site_local_ts(s, sites=all_sites, users=all_users, groups=all_groups, policies=all_policies, routes=all_routes)
-    text, fname = vendors.generate_for_site(s, local_ts, vendor=vendor, routes=all_routes, dynamic_ts=dynamic_ts, cert_row=cert_row)
+    ca_pem = pki.ca_pem() if vendor == 'json' else ''
+    text, fname = vendors.generate_for_site(
+        s, local_ts, vendor=vendor, routes=all_routes, dynamic_ts=dynamic_ts, cert_row=cert_row, ca_pem=ca_pem
+    )
+    if vendor == 'json':
+        return Response(
+            content=text,
+            media_type='application/json',
+            headers={'Cache-Control': 'no-store', 'Content-Disposition': f'attachment; filename="{fname}"'},
+        )
     return PlainTextResponse(
         text,
         headers={'Cache-Control': 'no-store', 'Content-Disposition': f'attachment; filename="{fname}"'},
