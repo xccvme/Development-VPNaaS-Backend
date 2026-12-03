@@ -651,6 +651,7 @@ def gateway_metadata():
             'vendor_configs': ['swanctl', 'ipsec_conf', 'json', 'generic', 'script', 'mikrotik', 'fortigate', 'cisco'],
             'client_profiles': ['json', 'mobileconfig', 'sswan', 'windows', 'manual'],
             'token_rbac': True,
+            'backup_export_import': True,
             'openvpn': False,
             'bgp': False,
         },
@@ -1427,3 +1428,55 @@ def diagnostics_check(body: dict):
         'policy': {'allowed': policy_allowed, 'reason': policy_reason},
         'ping': ping_result,
     }
+
+
+# ---------- Admin Backup Export / Import (Backend-only) ----------
+
+@app.get('/api/backup/export', dependencies=[Depends(require_admin)])
+def api_backup_export(
+    include_pki: bool = Query(default=True),
+    include_tokens: bool = Query(default=True),
+    include_telemetry: bool = Query(default=True),
+):
+    """Export full VPNaaS state (S2S, C2S, Groups, Routes, Firewall Rules, PKI). Admin-only."""
+    import backup
+    bundle = backup.export_bundle(
+        include_pki=include_pki,
+        include_tokens=include_tokens,
+        include_telemetry=include_telemetry,
+        include_api_key=False,
+    )
+    stamp = bundle['exported_at'].replace('-', '').replace(':', '')
+    return JSONResponse(
+        bundle,
+        headers={
+            'Cache-Control': 'no-store',
+            'Content-Disposition': f'attachment; filename="vpnaas-backup-{stamp}.json"',
+        },
+    )
+
+
+@app.post('/api/backup/import', dependencies=[Depends(require_admin)])
+def api_backup_import(
+    body: dict = Body(...),
+    restore_pki: bool = Query(default=True),
+    restore_tokens: bool = Query(default=True),
+    restore_telemetry: bool = Query(default=True),
+    dry_run: bool = Query(default=False),
+):
+    """Validate and atomically restore a VPNaaS backup bundle (S2S, C2S, Groups, Routes, Firewall Rules, PKI). Admin-only."""
+    import backup
+    if dry_run:
+        return JSONResponse(
+            {'dry_run': True, 'valid': True, **backup.summary_of_bundle(body)},
+            headers={'Cache-Control': 'no-store'},
+        )
+    result = backup.import_bundle(
+        body,
+        restore_pki=restore_pki,
+        restore_tokens=restore_tokens,
+        restore_telemetry=restore_telemetry,
+        restore_api_key=False,
+        apply_vpn=True,
+    )
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})

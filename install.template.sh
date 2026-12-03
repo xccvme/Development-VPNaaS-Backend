@@ -96,6 +96,18 @@ set -euo pipefail
 exec /opt/vpnaas/backend/venv/bin/python /opt/vpnaas/backend/bootstrap.py --seal
 PREPIMG
 chmod 700 /usr/local/sbin/vpnaas-prepare-image
+cat > /usr/local/sbin/vpnaas-backup <<'BKCLI'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo 'Run as root (sudo vpnaas-backup export|inspect|import ...)' >&2; exit 1; }
+if [[ -f /etc/vpnaas/backend.env ]]; then
+    set -a
+    . /etc/vpnaas/backend.env
+    set +a
+fi
+exec /opt/vpnaas/backend/venv/bin/python /opt/vpnaas/backend/backup.py "$@"
+BKCLI
+chmod 700 /usr/local/sbin/vpnaas-backup
 cat > /etc/systemd/system/vpnaas-bootstrap.service <<'BOOT'
 [Unit]
 Description=VPNaaS first-boot & golden-image network/PKI bootstrap
