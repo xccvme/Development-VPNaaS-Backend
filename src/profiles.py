@@ -192,6 +192,8 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
         <string>Medium</string>
         <key>DisableMOBIKE</key>
         <integer>0</integer>
+        <key>EnablePFS</key>
+        <integer>0</integer>
         <key>IKESecurityAssociationParameters</key>
         <dict>
           <key>EncryptionAlgorithm</key>
@@ -200,6 +202,8 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
           <string>SHA2-256</string>
           <key>DiffieHellmanGroup</key>
           <integer>14</integer>
+          <key>LifeTimeInMinutes</key>
+          <integer>480</integer>
         </dict>
         <key>ChildSecurityAssociationParameters</key>
         <dict>
@@ -209,6 +213,8 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
           <string>SHA2-256</string>
           <key>DiffieHellmanGroup</key>
           <integer>14</integer>
+          <key>LifeTimeInMinutes</key>
+          <integer>120</integer>
         </dict>
 {auth_xml}
       </dict>
@@ -254,7 +260,7 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
     sswan_type = {
         'eap-mschapv2': 'ikev2-eap',
         'pubkey': 'ikev2-cert',
-        'eap-tls': 'ikev2-cert-eap',
+        'eap-tls': 'ikev2-eap-tls',
     }.get(auth_method, 'ikev2-eap')
 
     doc = {
@@ -264,8 +270,11 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
         'remote': {
             'addr': server,
             'id': profile['server_id'],
+            'certreq': True,
         },
         'local': {},
+        'ike-proposal': 'aes256-sha256-modp2048',
+        'esp-proposal': 'aes256-sha256',
         'mtu': 1360,
         'ipv6-transport': False,
         'split-tunneling': {
@@ -277,12 +286,18 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
         doc['remote']['cert'] = ca_b64
     if auth_method == 'eap-mschapv2':
         doc['local']['eap_id'] = user
+    elif auth_method == 'eap-tls':
+        doc['local']['eap_id'] = user
+        if p12_bytes:
+            doc['local']['p12'] = base64.b64encode(p12_bytes).decode('ascii')
     else:
         doc['local']['id'] = profile.get('client_id', user)
         if p12_bytes:
             doc['local']['p12'] = base64.b64encode(p12_bytes).decode('ascii')
     if mode != 'full':
         doc['split-tunneling']['subnets'] = list(profile.get('allowed_cidrs', []))
+    elif profile.get('dns'):
+        doc['dns-servers'] = list(profile.get('dns', []))
 
     fname = f'VPNaaS-{_safe_filename(user)}.sswan'
     return json.dumps(doc, indent=2) + '\n', fname
@@ -295,7 +310,8 @@ def build_windows_ps1(profile: dict) -> tuple:
     mode = profile['traffic_mode']
     auth_method = profile.get('auth_method', 'eap-mschapv2')
     ca_pem = profile.get('ca_certificate', '').strip()
-    cidrs = profile.get('allowed_cidrs', [])
+    cidrs = [str(ipaddress.IPv4Network(c, strict=False)) for c in profile.get('allowed_cidrs', [])]
+    conn_name = f'VPNaaS-{user}'
 
     auth_flag = 'MachineCertificate' if auth_method == 'pubkey' else 'Eap'
     cert_note = ''
@@ -303,39 +319,63 @@ def build_windows_ps1(profile: dict) -> tuple:
         cert_note = '# Catatan X.509: Import bundle .p12 client ke Cert:\\LocalMachine\\My sebelum Connect.\n'
     elif auth_method == 'eap-tls':
         cert_note = '# Catatan EAP-TLS: Import bundle .p12 client ke Cert:\\CurrentUser\\My dan pilih Smart Card/Certificate pada EAP.\n'
-    route_lines = []
-    if mode != 'full':
-        for c in cidrs:
-            route_lines.append(f"Add-VpnConnectionRoute -ConnectionName $ConnName -DestinationPrefix '{c}' -ErrorAction SilentlyContinue")
-    routes_block = '\n'.join(route_lines) if route_lines else '# Full-tunnel: semua trafik IPv4 lewat VPN'
+
+    split_bool = '$true' if mode != 'full' else '$false'
+    if mode != 'full' and cidrs:
+        cidr_array = ','.join(f'"{c}"' for c in cidrs)
+        routes_block = (
+            '# Bersihkan route lama & tambahkan route saat pemasangan awal\n'
+            'foreach ($r in @((Get-VpnConnection -Name $ConnName).Routes)) { '
+            'Remove-VpnConnectionRoute -ConnectionName $ConnName -DestinationPrefix $r.DestinationPrefix -Confirm:$false -ErrorAction SilentlyContinue }\n'
+            f'foreach ($net in @({cidr_array})) {{ '
+            'Add-VpnConnectionRoute -ConnectionName $ConnName -DestinationPrefix $net -ErrorAction SilentlyContinue }'
+        )
+    else:
+        routes_block = (
+            '# Full-tunnel: semua trafik IPv4 lewat VPN\n'
+            'foreach ($r in @((Get-VpnConnection -Name $ConnName).Routes)) { '
+            'Remove-VpnConnectionRoute -ConnectionName $ConnName -DestinationPrefix $r.DestinationPrefix -Confirm:$false -ErrorAction SilentlyContinue }'
+        )
 
     ps1 = f'''#Requires -RunAsAdministrator
 # VPNaaS Windows Native IKEv2 Setup - {user}
 # Jalankan di PowerShell (Run as Administrator). Password dimasukkan saat Connect.
 {cert_note}$ErrorActionPreference = 'Stop'
-$ConnName = '{user}'
+$ConnName = '{conn_name}'
 $Server   = '{server}'
 
+# 1. Install Root CA ke Trusted Root Certification Authorities (LocalMachine\\Root)
 $CaPem = @'
 {ca_pem}
 '@
 if ($CaPem.Trim().Length -gt 0) {{
-    $TempCa = Join-Path $env:TEMP "vpnaas-ca-{_safe_filename(user)}.pem"
+    $TempCa = Join-Path $env:TEMP "vpnaas-ca-{_safe_filename(user)}.cer"
     [IO.File]::WriteAllText($TempCa, $CaPem, [Text.Encoding]::ASCII)
-    certutil -addstore -f Root $TempCa | Out-Null
-    Remove-Item $TempCa -Force -ErrorAction SilentlyContinue
+    try {{
+        Import-Certificate -FilePath $TempCa -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null
+    }} catch {{
+        certutil -addstore -f Root $TempCa | Out-Null
+    }} finally {{
+        Remove-Item $TempCa -Force -ErrorAction SilentlyContinue
+    }}
 }}
 
+# 2. Buat / perbarui profil VPN IKEv2
+$existing = Get-VpnConnection -Name $ConnName -ErrorAction SilentlyContinue
+if ($existing -and $existing.ConnectionStatus -ne 'Disconnected') {{
+    throw "Putuskan koneksi '$ConnName' terlebih dahulu sebelum menjalankan script ini."
+}}
 Remove-VpnConnection -Name $ConnName -Force -ErrorAction SilentlyContinue
 Add-VpnConnection -Name $ConnName -ServerAddress $Server -TunnelType Ikev2 -AuthenticationMethod {auth_flag} -EncryptionLevel Required -Force
-Set-VpnConnectionIPsecConfiguration -ConnectionName $ConnName `
-    -AuthenticationTransformConstants SHA256128 `
-    -CipherTransformConstants AES256 `
-    -EncryptionMethod AES256 `
-    -IntegrityCheckMethod SHA256 `
-    -DHGroup Group14 `
-    -PfsGroup None -Force
-Set-VpnConnection -Name $ConnName -SplitTunneling ${str(mode != 'full')}
+
+# 3. Pengaturan kriptografi IPsec (FIPS: AES256 / SHA256 / DH Group 14 / No PFS)
+Set-VpnConnectionIPsecConfiguration -ConnectionName $ConnName -AuthenticationTransformConstants SHA256128 -CipherTransformConstants AES256 -EncryptionMethod AES256 -IntegrityCheckMethod SHA256 -DHGroup Group14 -PfsGroup None -Force
+
+# 4. Set Split Tunneling
+Set-VpnConnection -Name $ConnName -SplitTunneling {split_bool}
+Get-VpnConnection -Name $ConnName | Select-Object Name,ConnectionStatus,SplitTunneling
+
+# 5. Route tujuan VPN
 {routes_block}
 Write-Host "Profil VPN '$ConnName' ($Server, mode={mode}, auth={auth_method}) siap digunakan."
 '''

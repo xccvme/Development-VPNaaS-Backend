@@ -80,19 +80,36 @@ def test_multiplatform_c2s_profiles(tmp_path, monkeypatch):
         assert 'com.apple.security.root' in types and 'com.apple.vpn.managed' in types
         vpn_p = next(p for p in plist['PayloadContent'] if p['PayloadType'] == 'com.apple.vpn.managed')
         assert vpn_p['VPNType'] == 'IKEv2' and vpn_p['IKEv2']['AuthName'] == 'remote-worker'
+        assert vpn_p['IKEv2']['EnablePFS'] == 0
+        assert vpn_p['IKEv2']['IKESecurityAssociationParameters']['DiffieHellmanGroup'] == 14
+        assert vpn_p['IPv4']['OverridePrimary'] == 0
         assert vpn_p['IPv4']['IncludedRoutes'][0]['DestinationAddress'] == '10.10.7.0'
 
-        # 2. Android strongSwan .sswan -> valid JSON with cert & split subnets
+        # 2. Android strongSwan .sswan -> valid JSON with cert, FIPS proposals & split subnets
         ss = c.get(f"/api/users/{u['id']}/profile?format=sswan")
         assert ss.status_code == 200 and '.sswan' in ss.headers['content-disposition']
         doc = json.loads(ss.text)
         assert doc['type'] == 'ikev2-eap' and doc['local']['eap_id'] == 'remote-worker'
+        assert doc['ike-proposal'] == 'aes256-sha256-modp2048' and doc['esp-proposal'] == 'aes256-sha256'
         assert doc['split-tunneling']['subnets'] == ['10.10.7.0/24'] and 'cert' in doc['remote']
 
-        # 3. Windows .ps1 -> PowerShell setup without leaking plaintext password
+        # 3. Windows .ps1 -> PowerShell setup with Root CA, FIPS crypto, Split Tunneling & initial routes (no password)
         win = c.get(f"/api/users/{u['id']}/profile?format=windows")
         assert win.status_code == 200 and '.ps1' in win.headers['content-disposition']
-        assert 'Add-VpnConnection' in win.text and 'DHGroup Group14' in win.text
+        for want in (
+            '#Requires -RunAsAdministrator',
+            'Cert:\\LocalMachine\\Root',
+            'Add-VpnConnection',
+            'Set-VpnConnectionIPsecConfiguration',
+            'SHA256128',
+            'DHGroup Group14',
+            'PfsGroup None',
+            '-SplitTunneling $true',
+            'Get-VpnConnection -Name $ConnName | Select-Object Name,ConnectionStatus,SplitTunneling',
+            'foreach ($net in @("10.10.7.0/24"))',
+            'Add-VpnConnectionRoute',
+        ):
+            assert want in win.text, f'Windows .ps1 missing {want}'
         assert 'worker-secret-password' not in win.text
 
         # 4. Universal manual .conf guide & Root CA .crt / leaf .crt / .key downloads
