@@ -46,7 +46,7 @@ def plan(users, sas):
         limit = user.get('max_sessions', 3)
         mine = []
         for sa in sas:
-            if sa.get('state') != 'ESTABLISHED' or _uid(sa) is None:
+            if sa.get('state') not in ('ESTABLISHED', 'REKEYING') or _uid(sa) is None:
                 continue
             identity = sa.get('remote-eap-id') or sa.get('remote-xauth-id')
             if (identity != user['username']) if identity else (sa.get('name') != 'user-' + str(user['id'])):

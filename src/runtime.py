@@ -83,6 +83,10 @@ def _format_remote(sa):
     return f'{host}:{port}' if port else host
 
 
+_ACTIVE_IKE_STATES = ('ESTABLISHED', 'REKEYING')
+_ACTIVE_CHILD_STATES = ('INSTALLED', 'REKEYING', 'UPDATING')
+
+
 def _user_matches_sa(user, sa):
     # Authenticated EAP identity takes precedence over configuration name.
     identity = sa.get('remote-eap-id') or sa.get('remote-xauth-id')
@@ -120,10 +124,10 @@ def user_runtime(users, sas=None):
                     continue
                 children = []
                 for child in (sa.get('child-sas') or {}).values():
-                    if isinstance(child, dict) and child.get('state') == 'INSTALLED':
+                    if isinstance(child, dict) and child.get('state') in _ACTIVE_CHILD_STATES:
                         children.append({
                             'child_id': child.get('uniqueid'),
-                            'state': 'INSTALLED',
+                            'state': child.get('state'),
                             'bytes_in': int(child.get('bytes-in', 0)),
                             'bytes_out': int(child.get('bytes-out', 0)),
                         })
@@ -136,7 +140,14 @@ def user_runtime(users, sas=None):
                     'virtual_ips': sa.get('remote-vips', []),
                     'children': children,
                 })
-            active_sessions = [s for s in sessions if s['ike_state'] == 'ESTABLISHED' and s['children']]
+            # Native IKEv2 clients (e.g., Windows 10/11 split-tunnel) tear down idle Quick Mode
+            # CHILD_SAs after ~300s while keeping the authenticated IKE_SA ESTABLISHED with its
+            # leased virtual IP and responding to DPD every 30s. Treat an ESTABLISHED/REKEYING
+            # C2S IKE_SA holding active children OR a leased virtual IP as Online.
+            active_sessions = [
+                s for s in sessions
+                if s['ike_state'] in _ACTIVE_IKE_STATES and (s['children'] or s['virtual_ips'])
+            ]
             active = bool(active_sessions)
             first_remote = None
             if active_sessions:
@@ -148,7 +159,7 @@ def user_runtime(users, sas=None):
                 'runtime_status': 'Active' if active else 'Down',
                 'online': active,
                 'session_count': len(active_sessions),
-                'virtual_ips': sorted({ip for s in sessions for ip in s['virtual_ips']}),
+                'virtual_ips': sorted({ip for s in active_sessions for ip in s['virtual_ips']}),
                 'sessions': sessions,
                 'last_remote_host': first_remote,
             }
@@ -182,9 +193,9 @@ def _sa_state_for_conn(sas, conn_name):
             continue
         children = [
             ch for ch in (sa.get('child-sas') or {}).values()
-            if isinstance(ch, dict) and ch.get('state') == 'INSTALLED'
+            if isinstance(ch, dict) and ch.get('state') in _ACTIVE_CHILD_STATES
         ]
-        active = sa.get('state') == 'ESTABLISHED' and bool(children)
+        active = sa.get('state') in _ACTIVE_IKE_STATES and bool(children)
         if state['status'] == 'active' and not active:
             continue
         remote = _format_remote(sa)

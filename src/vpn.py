@@ -400,6 +400,7 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
  local_addrs = {bind}
  remote_addrs = %any
  proposals = {DEFAULT_IKE_PROPOSALS}
+ rekey_time = 28800s
  pools = {','.join(pool_names(u))}
  fragmentation = yes
  send_cert = always
@@ -414,6 +415,7 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
  local_ts = {local_ts}
  remote_ts = dynamic
  esp_proposals = {DEFAULT_ESP_PROPOSALS}
+ rekey_time = 7200s
  dpd_action = clear
  }} }}
 }}''')
