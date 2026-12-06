@@ -44,7 +44,13 @@ _VALIDATION_ORDER = ('certs', 'sites', 'groups', 'routes', 'users', 'connections
 PKI_KEYS = ('ca_cert_pem', 'ca_key_pem', 'server_cert_pem', 'server_key_pem', 'crl_pem')
 DEFAULT_ENV_PATH = Path('/etc/vpnaas/backend.env')
 DEFAULT_API_KEY_PATH = Path('/etc/vpnaas/api.key')
-_KDF_ITERATIONS = 310000
+_KDF_ITERATIONS = 600000
+_ALLOWED_CERT_FIELDS = {
+    'name', 'san', 'target_type', 'revoked', 'revoked_at', 'csr_signed',
+    'cert_pem', 'private_key_pem', 'subject', 'issuer', 'serial', 'key_bits',
+    'not_before', 'not_after', 'no_expiration', 'days_remaining', 'expired',
+    'san_ips', 'san_dns', 'san_emails', 'sha256_fingerprint',
+}
 
 
 def _now_utc_iso() -> str:
@@ -84,6 +90,7 @@ def _load_env_into_process(env_path: Path = None):
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600):
+    import time
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
@@ -95,7 +102,14 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -260,12 +274,15 @@ def export_bundle(
     return bundle
 
 
-def _validate_cert_record(ident: int, body: dict, seen_active_sans: set) -> dict:
-    """Validate an imported leaf certificate row inside `data.certs`."""
+def _validate_cert_record(ident: int, body: dict, seen_active_sans: set, prev_revoked_serials: set = None) -> dict:
+    """Validate an imported leaf certificate row inside `data.certs` with strict field allowlist & revocation preservation."""
     import pki
     import store
     if not isinstance(body, dict):
         raise HTTPException(422, f'data.certs[{ident}] harus berupa object')
+    unknown = set(body) - _ALLOWED_CERT_FIELDS
+    if unknown:
+        raise HTTPException(422, f'data.certs[{ident}] memuat field tidak dikenal: {", ".join(sorted(unknown))}')
     try:
         name = store.safe(body.get('name'))
     except ValueError:
@@ -281,6 +298,16 @@ def _validate_cert_record(ident: int, body: dict, seen_active_sans: set) -> dict
         cert_obj = x509.load_pem_x509_certificate(cert_pem.encode('utf-8'))
     except Exception as exc:
         raise HTTPException(422, f'data.certs[{ident}].cert_pem rusak: {exc}')
+    actual_serial = format(cert_obj.serial_number, 'x')
+    declared_serial = body.get('serial')
+    if declared_serial is not None:
+        if not isinstance(declared_serial, str):
+            raise HTTPException(422, f'data.certs[{ident}].serial tidak valid')
+        try:
+            if int(declared_serial, 16) != cert_obj.serial_number:
+                raise ValueError('serial mismatch')
+        except ValueError:
+            raise HTTPException(422, f'data.certs[{ident}].serial tidak cocok dengan cert_pem')
     key_pem = body.get('private_key_pem')
     if key_pem:
         try:
@@ -290,16 +317,29 @@ def _validate_cert_record(ident: int, body: dict, seen_active_sans: set) -> dict
         except Exception as exc:
             raise HTTPException(422, f'data.certs[{ident}].private_key_pem tidak valid: {exc}')
     revoked = bool(body.get('revoked', False))
+    revoked_at = body.get('revoked_at')
+    if prev_revoked_serials and actual_serial in prev_revoked_serials and not revoked:
+        revoked = True
+        revoked_at = revoked_at or _now_utc_iso()
     if not revoked:
         cf = san.casefold()
         if cf in seen_active_sans:
             raise HTTPException(422, f"Duplikat SAN aktif '{san}' di dalam backup")
         seen_active_sans.add(cf)
-    clean = dict(body)
-    clean['name'] = name
-    clean['san'] = san
-    clean['target_type'] = target_type
-    clean['revoked'] = revoked
+    meta = pki.cert_metadata(cert_pem.encode('utf-8'))
+    clean = {
+        'name': name,
+        'san': san,
+        'target_type': target_type,
+        'revoked': revoked,
+        'revoked_at': revoked_at if revoked else None,
+        'cert_pem': cert_pem,
+        **meta,
+    }
+    if key_pem:
+        clean['private_key_pem'] = key_pem
+    if body.get('csr_signed'):
+        clean['csr_signed'] = True
     return clean
 
 
@@ -447,7 +487,7 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
     }
 
 
-def _re_validate_objects_in_db(parsed: dict, check_nft: bool = False) -> dict:
+def _re_validate_objects_in_db(parsed: dict, check_nft: bool = False, prev_revoked_serials: set = None) -> dict:
     """Re-validate EVERY imported object through `store.validate()` inside an active DB transaction.
 
     Prevents nftables/swanctl config injection via crafted backup JSON (`BAK-01`, `BAK-02`).
@@ -461,7 +501,7 @@ def _re_validate_objects_in_db(parsed: dict, check_nft: bool = False) -> dict:
     # 1. Validate & insert certs first (dependency for pubkey/eap-tls sites & users)
     seen_sans = set()
     for ident, body in parsed['objects']['certs']:
-        c_clean = _validate_cert_record(ident, body, seen_sans)
+        c_clean = _validate_cert_record(ident, body, seen_sans, prev_revoked_serials=prev_revoked_serials)
         store.db.execute('INSERT INTO objects(id, kind, body) VALUES(?,?,?)', (ident, 'certs', json.dumps(c_clean)))
         cleaned['certs'].append((ident, c_clean))
 
@@ -546,7 +586,7 @@ def semantic_validate_bundle(bundle: dict, *, restore_pki: bool = True, check_nf
     import store
 
     parsed = validate_bundle(bundle, restore_pki=restore_pki)
-    with store.lock, network.configuration_lock():
+    with network.configuration_lock(), store.lock:
         prev_pool_env = os.environ.get('VPNAAS_POOL_CIDR')
         try:
             if parsed['pool_cidr']:
@@ -605,9 +645,17 @@ def import_bundle(
         'crl_pem': (pki.crl_path(), 0o644),
     }
 
-    with store.lock, network.configuration_lock():
+    with network.configuration_lock(), store.lock:
         prev_users = store.rows('users')
         prev_sites = store.rows('sites')
+        prev_conns = store.rows('connections')
+        prev_revoked_serials = {
+            c.get('serial') for c in store.rows('certs')
+            if c.get('revoked') and c.get('serial')
+        } if not restore_pki else set()
+        prev_revoked_token_hashes = {
+            r[0] for r in store.db.execute('SELECT token_hash FROM tokens WHERE revoked = 1').fetchall()
+        }
         prev_env_bytes = env_file.read_bytes() if env_file.exists() else None
         prev_pool_env = os.environ.get('VPNAAS_POOL_CIDR')
         prev_api_key_bytes = key_file.read_bytes() if key_file.exists() else None
@@ -622,7 +670,7 @@ def import_bundle(
                     _update_env_key(env_file, 'VPNAAS_POOL_CIDR', parsed['pool_cidr'])
 
             # Re-validate every single object through store.validate() before touching disk/VPN!
-            _re_validate_objects_in_db(parsed, check_nft=False)
+            _re_validate_objects_in_db(parsed, check_nft=False, prev_revoked_serials=prev_revoked_serials)
             _sync_sqlite_sequence(store.db, 'objects')
 
             if restore_pki and parsed['pki_files']:
@@ -652,12 +700,14 @@ def import_bundle(
             if restore_tokens:
                 store.db.execute('DELETE FROM tokens')
                 for tk in parsed['tokens']:
+                    # Preserve local revocations so importing an older backup never revives a revoked token (BAK-04).
+                    eff_revoked = 1 if (int(tk.get('revoked', 0)) or tk['token_hash'] in prev_revoked_token_hashes) else 0
                     store.db.execute(
                         'INSERT INTO tokens(id, name, token_hash, prefix, role, created_at, expires_at, revoked, last_used_at) '
                         'VALUES(?,?,?,?,?,?,?,?,?)',
                         (
                             tk['id'], tk['name'], tk['token_hash'], tk['prefix'], tk['role'],
-                            tk.get('created_at'), tk.get('expires_at'), int(tk.get('revoked', 0)), tk.get('last_used_at'),
+                            tk.get('created_at'), tk.get('expires_at'), eff_revoked, tk.get('last_used_at'),
                         ),
                     )
                 _sync_sqlite_sequence(store.db, 'tokens')
@@ -699,9 +749,10 @@ def import_bundle(
                 if pki_restored:
                     pki.reload_creds()
                 vpn.apply()
-                # Terminate old SAs for users/sites removed or whose credentials changed (BAK-06).
+                # Terminate old SAs for users/sites/connections removed or whose credentials changed (BAK-06).
                 new_users = {u['id']: u for u in store.rows('users')}
                 new_sites = {s['id']: s for s in store.rows('sites')}
+                new_conns = {c['id']: c for c in store.rows('connections')}
                 for pu in prev_users:
                     nu = new_users.get(pu['id'])
                     if not nu or not nu.get('enabled', True) or nu.get('password') != pu.get('password') or nu.get('cert_id') != pu.get('cert_id') or nu.get('username') != pu.get('username'):
@@ -714,6 +765,13 @@ def import_bundle(
                     if not ns or not ns.get('enabled', True) or ns.get('psk') != ps.get('psk') or ns.get('cert_id') != ps.get('cert_id') or ns.get('ike_id') != ps.get('ike_id'):
                         try:
                             vpn.revoke('sites', ps['id'])
+                        except Exception:
+                            pass
+                for pc in prev_conns:
+                    nc = new_conns.get(pc['id'])
+                    if not nc or not nc.get('enabled', True) or nc != pc:
+                        try:
+                            vpn.revoke('connections', pc['id'], row=pc)
                         except Exception:
                             pass
 

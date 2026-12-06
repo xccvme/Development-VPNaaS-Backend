@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from fastapi import HTTPException
 from store import (
     DEFAULT_ESP_LIFETIME,
@@ -19,6 +20,7 @@ from store import (
     effective_user_cidrs,
     effective_user_policy,
     effective_user_site_ids,
+    fips_mode,
     parse_ports,
     rows,
     site_effective_subnets,
@@ -41,6 +43,33 @@ ISOLATED_SENTINEL = '192.0.2.254/32'
 
 _SAFE_TOKEN_RE = re.compile(r'^[A-Za-z0-9_@.:,%+-]{1,256}$')
 _SAFE_SECRET_RE = re.compile(r'^[^\r\n"\\{};]{1,256}$')
+_EAP_DYNAMIC_CACHE = {'ts': 0.0, 'val': None}
+
+
+def eap_dynamic_available(refresh: bool = False) -> bool:
+    """Detect whether strongSwan actually has the `eap-dynamic` plugin loaded (absent on Debian 13)."""
+    if os.environ.get('VPNAAS_DRY_RUN') == '1':
+        return os.environ.get('VPNAAS_TEST_EAP_DYNAMIC', '0') == '1'
+    now = time.monotonic()
+    if not refresh and _EAP_DYNAMIC_CACHE['val'] is not None and (now - _EAP_DYNAMIC_CACHE['ts']) < 60.0:
+        return bool(_EAP_DYNAMIC_CACHE['val'])
+    try:
+        proc = subprocess.run(['swanctl', '--stats'], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            m = re.search(r'loaded plugins:\s*(.+)', proc.stdout, re.I)
+            if m:
+                tokens = {tok.strip().lower() for tok in m.group(1).split() if tok.strip()}
+                avail = 'eap-dynamic' in tokens
+                _EAP_DYNAMIC_CACHE['ts'] = now
+                _EAP_DYNAMIC_CACHE['val'] = avail
+                return avail
+    except Exception:
+        pass
+    # Fallback when charon is briefly restarting: check plugin shared library on disk (short cache).
+    avail = pathlib.Path('/usr/lib/ipsec/plugins/libstrongswan-eap-dynamic.so').exists()
+    _EAP_DYNAMIC_CACHE['ts'] = now - 55.0
+    _EAP_DYNAMIC_CACHE['val'] = avail
+    return avail
 
 
 def _s_token(value, label='token'):
@@ -360,7 +389,7 @@ def _site_block(site, local_ts, certs_by_id, remote_ts=None):
 }}'''
 
 
-def _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_id, c2s_ike, c2s_esp):
+def _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_id, c2s_ike, c2s_esp, eap_tls_exact_id=False):
     import pki
     i = int(u['id'])
     eff_cidrs = effective_user_cidrs(u, groups, sites, routes, policies=policies) if (
@@ -388,9 +417,10 @@ def _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_i
             return None
         client_id = _s_token(cert.get('san') or u['username'], 'eap_id')
         pin_line = f' certs = {pki.peer_cert_filename(cid)}\n' if (cid and cert.get('cert_pem')) else ''
+        id_line = client_id if eap_tls_exact_id else '%any'
         remote_block = f''' remote {{ auth = eap-tls
  eap_id = {client_id}
- id = %any
+ id = {id_line}
 {pin_line} cacerts = ca.pem
  revocation = strict
  }}'''
@@ -435,16 +465,18 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
     certs_by_id = {c['id']: c for c in (certs or [])}
     c2s_ike = _s_token(c2s_ike_proposals(), 'c2s_ike_proposals')
     c2s_esp = _s_token(c2s_esp_proposals(), 'c2s_esp_proposals')
+    strict_fips = fips_mode()
 
     lines = ['connections {']
-    for c in connections:
-        if not c['enabled']:
-            continue
-        if is_hub(c):
-            lines.extend(hub_blocks(c))
-            continue
-        i = int(c['id'])
-        lines.append(f'''site-{i} {{
+    if not strict_fips:
+        for c in connections:
+            if not c['enabled']:
+                continue
+            if is_hub(c):
+                lines.extend(hub_blocks(c))
+                continue
+            i = int(c['id'])
+            lines.append(f'''site-{i} {{
  version = 2
  local_addrs = {bind}
  remote_addrs = {_s_token(c['remote_address'], 'remote_address')}
@@ -479,26 +511,42 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
 
     # Render mutual-cert (pubkey) C2S users BEFORE EAP discovery so exact IDi matches directly.
     pubkey_users = [u for u in users if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'pubkey']
-    eap_mschap_users = [u for u in users if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2']
+    eap_mschap_users = [] if strict_fips else [
+        u for u in users if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2'
+    ]
     eap_tls_users = [u for u in users if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'eap-tls']
+
+    # Coexistence strategy:
+    # - When strongSwan ships `eap-dynamic`, use `auth = eap-dynamic` on c2s-eap-discovery.
+    # - When `eap-dynamic` is unavailable (e.g., Debian 13 strongSwan 6.0.1), render EAP-TLS users
+    #   with exact `id = <SAN>` BEFORE `c2s-eap-discovery` (which keeps `auth = eap-mschapv2`),
+    #   so MSCHAPv2, EAP-TLS, and pubkey clients all coexist cleanly without unsupported plugins!
+    use_eap_dynamic = bool(eap_mschap_users and eap_tls_users and eap_dynamic_available())
+    eap_tls_before_disc = bool(eap_mschap_users and eap_tls_users and not use_eap_dynamic)
 
     for u in pubkey_users:
         blk = _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_id, c2s_ike, c2s_esp)
         if blk:
             lines.append(blk)
 
-    # strongSwan 6.0.1: non-authorizing EAP discovery candidate (must stay BEFORE EAP user-* conns).
-    # Supports MSCHAPv2-only, EAP-TLS-only, and coexistence via eap-dynamic!
+    if eap_tls_before_disc:
+        for u in eap_tls_users:
+            blk = _render_user_block(
+                u, bind, pub, groups, sites, routes, policies, certs_by_id, c2s_ike, c2s_esp, eap_tls_exact_id=True
+            )
+            if blk:
+                lines.append(blk)
+
     if eap_mschap_users or eap_tls_users:
-        if eap_mschap_users and eap_tls_users:
+        if use_eap_dynamic:
             disc_auth = 'eap-dynamic'
             disc_cert_lines = '\n cacerts = ca.pem\n revocation = strict'
-        elif eap_tls_users:
-            disc_auth = 'eap-tls'
-            disc_cert_lines = '\n cacerts = ca.pem\n revocation = strict'
-        else:
+        elif eap_mschap_users:
             disc_auth = 'eap-mschapv2'
             disc_cert_lines = ''
+        else:
+            disc_auth = 'eap-tls'
+            disc_cert_lines = '\n cacerts = ca.pem\n revocation = strict'
         lines.append(f'''c2s-eap-discovery {{
  version = 2
  local_addrs = {bind}
@@ -519,7 +567,14 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
 }}''')
 
     for u in users:
-        if not u['enabled'] or u.get('auth_method', 'eap-mschapv2') == 'pubkey':
+        if not u['enabled']:
+            continue
+        am = u.get('auth_method', 'eap-mschapv2')
+        if am == 'pubkey':
+            continue
+        if am == 'eap-mschapv2' and strict_fips:
+            continue
+        if am == 'eap-tls' and eap_tls_before_disc:
             continue
         blk = _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_id, c2s_ike, c2s_esp)
         if blk:
@@ -529,25 +584,29 @@ def render(connections, users, sites=None, groups=None, policies=None, certs=Non
     for u in users:
         if not u['enabled']:
             continue
+        if strict_fips and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2':
+            continue
         dns = f"\n dns = {','.join(full_dns())}" if is_full(u, groups=groups) else ''
         for name, address in zip(pool_names(u, groups=groups), session_vips(u, groups=groups)):
             lines.append(f"{name} {{ addrs = {address}{dns}\n }}")
     lines.append('}\nsecrets {')
-    for c in connections:
-        if not c['enabled']:
-            continue
-        if is_hub(c):
-            for x in 'ab':
-                site = c['site_' + x]
-                lines.append(f'ike-hub-{int(c["id"])}-{x} {{ id-1 = {pub}\n id-2 = {_s_token(site["id"], "site_id")}\n secret = "{_s_secret(site["psk"])}"\n }}')
-        else:
-            lines.append(f'ike-{int(c["id"])} {{ id-1 = {pub}\n id-2 = {_s_token(c["remote_id"], "remote_id")}\n secret = "{_s_secret(c["psk"])}"\n }}')
+    if not strict_fips:
+        for c in connections:
+            if not c['enabled']:
+                continue
+            if is_hub(c):
+                for x in 'ab':
+                    site = c['site_' + x]
+                    lines.append(f'ike-hub-{int(c["id"])}-{x} {{ id-1 = {pub}\n id-2 = {_s_token(site["id"], "site_id")}\n secret = "{_s_secret(site["psk"])}"\n }}')
+            else:
+                lines.append(f'ike-{int(c["id"])} {{ id-1 = {pub}\n id-2 = {_s_token(c["remote_id"], "remote_id")}\n secret = "{_s_secret(c["psk"])}"\n }}')
     for s in sites:
         if s.get('enabled', True) and s.get('auth_method', 'psk') == 'psk':
             lines.append(f'ike-site-n-{int(s["id"])} {{ id-1 = {pub}\n id-2 = {_s_token(s["ike_id"], "ike_id")}\n secret = "{_s_secret(s["psk"])}"\n }}')
-    for u in users:
-        if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2':
-            lines.append(f'eap-{int(u["id"])} {{ id = {_s_token(u["username"], "username")}\n secret = "{_s_secret(u["password"])}"\n }}')
+    if not strict_fips:
+        for u in users:
+            if u['enabled'] and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2':
+                lines.append(f'eap-{int(u["id"])} {{ id = {_s_token(u["username"], "username")}\n secret = "{_s_secret(u["password"])}"\n }}')
     lines.append('}')
     return '\n'.join(lines) + '\n'
 
@@ -624,13 +683,33 @@ def _resolve_policy_endpoints(policy, users, groups, sites, routes=None):
 def _gateway_host_nets():
     nets = []
     seen = set()
-    for raw in (lan_ip(), public_ip(), bind_ip()):
+
+    def _add(raw):
         try:
-            ip = str(ipaddress.IPv4Address(raw))
+            addr = ipaddress.IPv4Address(str(raw).strip())
+            if addr.is_loopback or addr.is_unspecified:
+                return
+            ip = str(addr)
             if ip not in seen:
                 seen.add(ip)
                 nets.append(ipaddress.IPv4Network(ip + '/32'))
         except ValueError:
+            pass
+
+    for raw in (lan_ip(), public_ip(), bind_ip()):
+        _add(raw)
+    if os.environ.get('VPNAAS_DRY_RUN') != '1':
+        try:
+            import json as _json
+            proc = subprocess.run(['ip', '-j', '-4', 'addr', 'show'], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0 and proc.stdout:
+                for iface in _json.loads(proc.stdout):
+                    if (iface.get('ifname') or '') == 'lo':
+                        continue
+                    for info in iface.get('addr_info') or []:
+                        if info.get('family') == 'inet' and info.get('local'):
+                            _add(info['local'])
+        except Exception:
             pass
     return nets
 
@@ -671,19 +750,14 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
         pmatch = _proto_port_match(p)
         verdict = 'drop' if p.get('action', 'allow') == 'deny' else 'accept'
 
-        # Render policies targeting gateway host IP into chain input (scoped to VPN traffic):
-        # - Allow rules ONLY when explicitly targeting a gateway /32 host IP (never broad subnets /0 or LAN /24,
-        #   so forwarded LAN allow rules never accidentally open gateway SSH 22 / API 8000 / UI 8080!).
-        # - Deny rules whenever the destination covers a gateway host IP.
-        for dst in dsts:
-            dst_net = ipaddress.IPv4Network(dst)
-            if verdict == 'accept':
-                targets_gw = (dst_net.prefixlen == 32) and (dst_net in gw_nets)
-            else:
-                targets_gw = any(gn.subnet_of(dst_net) for gn in gw_nets)
-            if targets_gw:
-                for src in srcs:
-                    input_policy_rules.append(f'ip saddr {src} ip daddr {dst} meta ipsec exists {pmatch}{verdict}')
+        # Render ONLY explicit DENY policies targeting a gateway host IP into chain input.
+        # Allow policies NEVER punch holes into the gateway control plane (default-deny for IPsec -> gateway host).
+        if verdict == 'drop':
+            for dst in dsts:
+                dst_net = ipaddress.IPv4Network(dst)
+                if any(gn.subnet_of(dst_net) for gn in gw_nets):
+                    for src in srcs:
+                        input_policy_rules.append(f'ip saddr {src} ip daddr {dst} meta ipsec exists {pmatch}drop')
 
         if is_c2s_src:
             for src in srcs:
@@ -777,14 +851,16 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
                                 mss_seen.add(key)
                                 lines.append(f'ip saddr {src} ip daddr {dst} meta ipsec exists tcp flags & (syn|rst) == syn tcp option maxseg size > {FULL_MSS} tcp option maxseg size set {FULL_MSS}')
 
-    # Protect gateway management services (SSH 22, API 8000, UI 8080) from VPN clients & S2S peers
-    # without ever touching non-IPsec admin traffic (policy accept).
+    # Default-deny all IPsec tunnel traffic (C2S & S2S) targeting the gateway host itself
+    # (blocks SSH 22, custom SSH 2026, API 8000, UI 8080, and any other listening port),
+    # while leaving non-IPsec admin access & IKEv2 UDP 500/4500 completely untouched (policy accept).
     lines += ['}', 'chain input { type filter hook input priority 0; policy accept;']
     lines.append(f'ip saddr {pool} meta ipsec missing drop')
+    lines.append('ct state established,related accept')
     lines.extend(input_policy_rules)
     lines += [
-        f'ip saddr {pool} meta ipsec exists tcp dport {{ 22, 8000, 8080 }} drop',
-        'meta ipsec exists tcp dport { 22, 8000, 8080 } drop',
+        'meta ipsec exists icmp type echo-request accept',
+        'meta ipsec exists drop',
     ]
 
     lines += ['}', 'chain forward { type filter hook forward priority 0; policy drop;']
@@ -795,6 +871,9 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
     ]
 
     # Explicit forward policies in strict unified (priority, id) order (first-match wins!).
+    # Guard against plaintext unencrypted ingress arriving from the public interface before evaluating CIDR allow policies.
+    if forward_policy_rules:
+        lines.append(f'iifname "{pub_if}" meta ipsec missing drop')
     lines.extend(forward_policy_rules)
 
     for c in connections:
@@ -917,19 +996,24 @@ def reload_config(desired_conns=None):
         run(['swanctl', '--load-all'])
         return
 
-    desired_set = set(desired_conns)
-    # Check whether c2s-eap-discovery needs to be placed ahead of existing EAP user-* conns.
+    desired_list = list(desired_conns)
+    desired_set = set(desired_list)
+    # Check whether c2s-eap-discovery and user-* conns need relative reordering in charon
+    # (never touches site-*, site-n-*, or hub-* so active S2S tunnels remain completely undisturbed).
     need_discovery_reorder = False
     if 'c2s-eap-discovery' in desired_set:
         if 'c2s-eap-discovery' not in loaded_labels:
             need_discovery_reorder = any(lbl.startswith('user-') for lbl in loaded_labels)
         else:
             disc_idx = loaded_labels.index('c2s-eap-discovery')
-            # Only reorder if an EAP user (positioned after discovery in desired_conns) precedes it in VICI.
-            desired_after_disc = set(desired_conns[desired_conns.index('c2s-eap-discovery') + 1:])
-            need_discovery_reorder = any(
-                lbl in desired_after_disc and idx < disc_idx for idx, lbl in enumerate(loaded_labels)
-            )
+            desired_disc_idx = desired_list.index('c2s-eap-discovery')
+            desired_before_disc = {lbl for lbl in desired_list[:desired_disc_idx] if lbl.startswith('user-')}
+            desired_after_disc = {lbl for lbl in desired_list[desired_disc_idx + 1:] if lbl.startswith('user-')}
+            loaded_pos = {lbl: idx for idx, lbl in enumerate(loaded_labels)}
+            if any(lbl in desired_after_disc and idx < disc_idx for idx, lbl in enumerate(loaded_labels)):
+                need_discovery_reorder = True
+            elif any((lbl not in loaded_pos) or (loaded_pos[lbl] > disc_idx) for lbl in desired_before_disc):
+                need_discovery_reorder = True
 
     for raw_name, label in loaded:
         is_owned = (label == 'c2s-eap-discovery' or bool(OWNED.fullmatch(label)))
@@ -972,7 +1056,7 @@ def _apply_locked():
     nft_applied = False
     routes_applied = False
     try:
-        pki.sync_peer_certs(certs, active_cert_ids(users, sites))
+        pki.sync_peer_certs(certs, active_cert_ids(users, sites), prune=False)
         try:
             pki.ensure_fresh_crl([c for c in certs if c.get('revoked')])
         except Exception:
@@ -992,11 +1076,13 @@ def _apply_locked():
         atomic(CONF, text)
         reload_config(desired_conns=desired_conns)
         run(['nft', '-f', '-'], input=batch)
-        atomic(nft_path, rules)
         nft_applied = True
+        atomic(nft_path, rules)
         if not route_auto:
             routing.apply_routes(routes)
             routes_applied = True
+        # Prune stale peer-*.pem ONLY after full apply succeeds so rollback always has prior cert files.
+        pki.sync_peer_certs(certs, active_cert_ids(users, sites), prune=True)
     except Exception as exc:
         print(f'[vpnaas-apply] rollback triggered ({type(exc).__name__}): {exc}', file=sys.stderr, flush=True)
         atomic(CONF, old_conf)
@@ -1045,19 +1131,38 @@ def _terminate_user_sas_by_identity(user_row, certs=None) -> bool:
 def revoke(kind, ident, row=None):
     if kind not in ('users', 'connections', 'sites') or os.environ.get('VPNAAS_DRY_RUN') == '1':
         return
-    if kind == 'users' and row is not None:
-        if _terminate_user_sas_by_identity(row):
-            return
+    if kind == 'users':
+        if row is not None:
+            try:
+                certs_snapshot = rows('certs')
+            except Exception:
+                certs_snapshot = []
+            _terminate_user_sas_by_identity(row, certs=certs_snapshot)
+        # Always also terminate by connection name `user-<ident>` as defense-in-depth (e.g. EAP-TLS / pubkey).
+        result = subprocess.run(['swanctl', '--terminate', '--ike', f'user-{ident}', '--timeout', '5'], capture_output=True, text=True, timeout=8)
+        if result.returncode and 'no matching' not in (result.stdout + result.stderr).lower():
+            raise HTTPException(502, 'Unable to revoke existing VPN session')
+        return
     if kind == 'connections' and row and is_hub(row):
         names = [f'hub-{ident}-a', f'hub-{ident}-b']
     elif kind == 'sites':
         names = [f'site-n-{ident}']
     else:
-        names = [('user-' if kind == 'users' else 'site-') + str(ident)]
+        names = ['site-' + str(ident)]
     for name in names:
         result = subprocess.run(['swanctl', '--terminate', '--ike', name, '--timeout', '5'], capture_output=True, text=True, timeout=8)
         if result.returncode and 'no matching' not in (result.stdout + result.stderr).lower():
             raise HTTPException(502, 'Unable to revoke existing VPN session')
+
+
+def rekey_site_child(ident):
+    """Best-effort non-disruptive CHILD_SA rekey for a Multi-Site S2S tunnel (preserves IKE SA uniqueid)."""
+    if os.environ.get('VPNAAS_DRY_RUN') == '1':
+        return
+    try:
+        subprocess.run(['swanctl', '--rekey', '--child', f'site-n-{ident}-net'], capture_output=True, text=True, timeout=8)
+    except Exception:
+        pass
 
 
 def disconnect_user(user, ike_id=None):

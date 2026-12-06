@@ -1,19 +1,22 @@
+import datetime
 import ipaddress
 import json
 import os
 import re
 import secrets
 import subprocess
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from auth import (
     authorize,
+    clear_actor,
     create_token,
     list_tokens,
     require_admin,
@@ -31,9 +34,11 @@ from store import (
     db,
     delete_telemetry,
     detach_site_peers,
+    detect_identity_collisions,
     effective_user_cidrs,
     effective_user_policy,
     effective_user_site_ids,
+    esp_has_pfs,
     fips_mode,
     get,
     lock,
@@ -51,9 +56,13 @@ _LOG_REDACT = re.compile(
     r'(?i)(secret|password|passphrase|psk|x-api-key|x-p12-passphrase|x-backup-passphrase|authorization|bearer|vpnaas_[A-Za-z0-9_-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)(\s*[:=]\s*[^\s,;"]+)?'
 )
 _DISALLOWED_FIPS_PLUGINS = {
-    'md4', 'md5', 'sha1', 'rc2', 'des', 'blowfish', 'camellia',
-    'curve25519', 'chapoly', 'eap-md5', 'eap-mschapv2', 'test-vectors',
+    'md4', 'md5', 'sha1', 'sha2', 'sha3', 'rc2', 'des', 'blowfish', 'camellia',
+    'aes', 'aesni', 'gcm', 'ctr', 'ccm', 'cmac', 'xcbc', 'hmac', 'gmp',
+    'curve25519', 'chapoly', 'random', 'drbg', 'rdrand', 'af-alg', 'gcrypt',
+    'botan', 'wolfssl', 'ml', 'mgf1', 'kdf', 'fips-prf',
+    'eap-md5', 'eap-mschapv2', 'test-vectors',
 }
+_FIPS_HOST_CACHE = {'ts': 0.0, 'data': None}
 
 
 @asynccontextmanager
@@ -75,6 +84,23 @@ app = FastAPI(
     redoc_url='/redoc' if _public_docs else None,
     openapi_url='/openapi.json' if _public_docs else None,
 )
+
+
+_MAX_BODY_BYTES = 2 * 1024 * 1024
+_MAX_BACKUP_BODY_BYTES = 16 * 1024 * 1024
+
+
+@app.middleware('http')
+async def clear_actor_middleware(request: Request, call_next):
+    clear_actor()
+    try:
+        max_len = _MAX_BACKUP_BODY_BYTES if request.url.path == '/api/backup/import' else _MAX_BODY_BYTES
+        cl = request.headers.get('content-length')
+        if cl and cl.isdigit() and int(cl) > max_len:
+            return JSONResponse({'detail': 'Request body too large'}, status_code=413)
+        return await call_next(request)
+    finally:
+        clear_actor()
 
 
 @app.exception_handler(RequestValidationError)
@@ -255,6 +281,31 @@ def _snapshot_site_ts():
     return snap
 
 
+def _snapshot_user_cidrs():
+    """Capture {user_id: (user_row, frozenset(effective_user_cidrs))} across enabled C2S users."""
+    all_users = rows('users')
+    if not all_users:
+        return {}
+    all_groups = rows('groups')
+    all_sites = rows('sites')
+    all_routes = rows('routes')
+    all_policies = rows('policies')
+    snap = {}
+    for u in all_users:
+        if not u.get('enabled', True):
+            continue
+        snap[u['id']] = (u, frozenset(effective_user_cidrs(u, all_groups, all_sites, all_routes, policies=all_policies)))
+    return snap
+
+
+def _revoke_changed_users(before_users, after_users):
+    """Revoke ONLY C2S users whose effective traffic selectors changed after a policy mutation (NEW-S-12)."""
+    for uid, (u_row, before_cidrs) in before_users.items():
+        after_entry = after_users.get(uid)
+        if not after_entry or after_entry[1] != before_cidrs:
+            _call_revoke('users', uid, row=u_row)
+
+
 def _call_revoke(kind: str, ident: int, row=None):
     """Invoke vpn.revoke passing `row` when supported (keeps compatibility with 2-arg test stubs)."""
     import inspect
@@ -300,6 +351,44 @@ def _revoke_changed_sites(before_ts, after_ts, already_revoked=None):
             revoked.add(sid)
 
 
+def _rekey_changed_sites(before_ts, after_ts):
+    """Non-disruptively rekey CHILD_SA on sites whose Hub local_ts changed (preserves active IKE SA)."""
+    from vpn import rekey_site_child
+    for sid, (after_lts, after_rts) in after_ts.items():
+        if sid not in before_ts:
+            continue
+        before_lts, before_rts = before_ts[sid]
+        if before_lts != after_lts or before_rts != after_rts:
+            rekey_site_child(sid)
+
+
+def _auto_revoke_bound_cert(previous: dict, owner_kind: str, owner_id: int):
+    """Auto-revoke and update CRL for a leaf cert bound to a deleted user or site (prevents orphaned active certs)."""
+    cid = previous.get('cert_id')
+    if not cid:
+        return
+    try:
+        cert = get('certs', int(cid))
+    except HTTPException:
+        return
+    if cert.get('revoked'):
+        return
+    cert['revoked'] = True
+    cert['revoked_at'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    body = {k: v for k, v in cert.items() if k != 'id'}
+    db.execute('UPDATE objects SET body=? WHERE id=?', (json.dumps(body), int(cid)))
+    audit(
+        'auto_revoke',
+        'certs',
+        int(cid),
+        detail={'name': cert.get('name'), 'serial': cert.get('serial'), 'reason': f'{owner_kind}_deleted', 'owner_id': owner_id},
+    )
+    import pki
+    if pki.ca_key_path().exists() and pki.ca_cert_path().exists():
+        revoked_rows = [c for c in rows('certs') if c.get('revoked')]
+        pki.rebuild_crl(revoked_rows, reload=(os.environ.get('VPNAAS_DRY_RUN') != '1'))
+
+
 def _prepare_inline_cert(kind: str, body: dict, previous: dict = None):
     """Validate optional atomic inline `create_cert` spec on sites/users POST/PUT."""
     if not isinstance(body, dict) or 'create_cert' not in body or body['create_cert'] is None:
@@ -332,7 +421,8 @@ def _prepare_inline_cert(kind: str, body: dict, previous: dict = None):
     except ValueError:
         raise HTTPException(422, 'create_cert.name wajib (A-Z a-z 0-9 _ @ . : -)')
     raw_san = spec.get('san') or (f'{base_name}@vpnaas' if base_name else f'{cname}@vpnaas')
-    csan = check_cert_san_unique(raw_san)
+    ex_owner = (kind, previous['id']) if (previous and previous.get('id')) else None
+    csan = check_cert_san_unique(raw_san, exclude_owner=ex_owner)
     no_exp = spec.get('no_expiration', False)
     if type(no_exp) is not bool:
         raise HTTPException(422, 'create_cert.no_expiration harus boolean')
@@ -377,9 +467,17 @@ def _insert_inline_cert(cert_spec: dict) -> int:
     return cid
 
 
-def _compute_fips_status() -> dict:
-    """Inspect real host & runtime FIPS state (never hardcode fips_compliant=True)."""
+def _probe_fips_host(refresh: bool = False) -> dict:
+    """Cached (30s) inspection of OS kernel, OpenSSL, strongSwan, and Python cryptography FIPS posture."""
     dry_run = os.environ.get('VPNAAS_DRY_RUN') == '1'
+    now = time.monotonic()
+    if (
+        not dry_run
+        and not refresh
+        and _FIPS_HOST_CACHE['data'] is not None
+        and (now - _FIPS_HOST_CACHE['ts']) < 30.0
+    ):
+        return _FIPS_HOST_CACHE['data']
 
     # 1. Linux kernel FIPS mode
     kernel_fips = False
@@ -403,7 +501,7 @@ def _compute_fips_status() -> dict:
     except Exception:
         pass
 
-    # 3. System OpenSSL FIPS provider
+    # 3. System OpenSSL FIPS provider + MD5 enforcement check
     openssl_fips = False
     openssl_detail = 'dry-run' if dry_run else 'not checked'
     if not dry_run:
@@ -411,14 +509,20 @@ def _compute_fips_status() -> dict:
             proc = subprocess.run(['openssl', 'list', '-providers'], capture_output=True, text=True, timeout=5)
             if proc.returncode == 0:
                 out = proc.stdout
-                openssl_fips = ('name: OpenSSL FIPS Provider' in out) or ('\n  fips\n' in out and 'status: active' in out)
-                openssl_detail = 'fips provider active' if openssl_fips else 'default provider only'
+                has_provider = ('name: OpenSSL FIPS Provider' in out) or ('\n  fips\n' in out and 'status: active' in out)
+                if has_provider:
+                    md5_chk = subprocess.run(['openssl', 'dgst', '-md5'], input='', capture_output=True, text=True, timeout=5)
+                    md5_blocked = (md5_chk.returncode != 0)
+                    openssl_fips = md5_blocked
+                    openssl_detail = 'fips provider active (md5 blocked)' if md5_blocked else 'fips provider loaded but default properties still permit md5'
+                else:
+                    openssl_detail = 'default provider only'
             else:
                 openssl_detail = 'openssl list failed'
         except Exception as exc:
             openssl_detail = str(exc)
 
-    # 4. strongSwan loaded plugins
+    # 4. strongSwan loaded plugins (strict allowlist: openssl must be loaded and no non-FIPS crypto plugin loaded)
     sw_fips = False
     sw_disallowed = []
     sw_detail = 'dry-run' if dry_run else 'unavailable'
@@ -435,24 +539,72 @@ def _compute_fips_status() -> dict:
         except Exception as exc:
             sw_detail = str(exc)
 
-    # 5. Active EAP-MSCHAPv2 accounts (MD4/DES, non-approved)
+    result = {
+        'kernel_fips': kernel_fips,
+        'kernel_raw': kernel_raw,
+        'py_fips': py_fips,
+        'py_openssl': py_openssl,
+        'openssl_fips': openssl_fips,
+        'openssl_detail': openssl_detail,
+        'sw_fips': sw_fips,
+        'sw_disallowed': sw_disallowed,
+        'sw_detail': sw_detail,
+    }
+    if not dry_run:
+        _FIPS_HOST_CACHE['ts'] = now
+        _FIPS_HOST_CACHE['data'] = result
+    return result
+
+
+def _compute_fips_status(refresh: bool = False) -> dict:
+    """Inspect real host & runtime FIPS state (never hardcode fips_compliant=True)."""
+    host = _probe_fips_host(refresh=refresh)
+
+    # 5. Active EAP-MSCHAPv2 accounts (MD4/DES, non-approved), legacy non-PFS S2S, & app configuration
     with lock:
         mschap_count = sum(
             1 for u in rows('users')
             if u.get('enabled', True) and u.get('auth_method', 'eap-mschapv2') == 'eap-mschapv2'
         )
+        legacy_conn_count = sum(1 for c in rows('connections') if c.get('enabled', True))
+        non_pfs_site_count = sum(
+            1 for s in rows('sites')
+            if s.get('enabled', True) and any(
+                not esp_has_pfs(tok) for tok in str(s.get('esp_proposals', '')).split(',') if tok.strip()
+            )
+        )
+    non_pfs_total = legacy_conn_count + non_pfs_site_count
+    app_fips = fips_mode()
+    prof = crypto_profile()
+    prof_ok = prof in ('fips', 'cnsa')
 
-    compliant = bool(kernel_fips and openssl_fips and sw_fips and py_fips and mschap_count == 0)
+    compliant = bool(
+        host['kernel_fips']
+        and host['openssl_fips']
+        and host['sw_fips']
+        and host['py_fips']
+        and mschap_count == 0
+        and non_pfs_total == 0
+        and app_fips
+        and prof_ok
+    )
     return {
         'fips_compliant': compliant,
-        'app_fips_mode': fips_mode(),
-        'crypto_profile': crypto_profile(),
+        'app_fips_mode': app_fips,
+        'crypto_profile': prof,
         'checks': {
-            'kernel_fips_enabled': {'ok': kernel_fips, 'value': kernel_raw},
-            'openssl_fips_provider': {'ok': openssl_fips, 'detail': openssl_detail},
-            'strongswan_fips_plugins': {'ok': sw_fips, 'detail': sw_detail, 'disallowed_plugins': sw_disallowed},
-            'python_cryptography_fips': {'ok': py_fips, 'openssl': py_openssl},
+            'kernel_fips_enabled': {'ok': host['kernel_fips'], 'value': host['kernel_raw']},
+            'openssl_fips_provider': {'ok': host['openssl_fips'], 'detail': host['openssl_detail']},
+            'strongswan_fips_plugins': {'ok': host['sw_fips'], 'detail': host['sw_detail'], 'disallowed_plugins': host['sw_disallowed']},
+            'python_cryptography_fips': {'ok': host['py_fips'], 'openssl': host['py_openssl']},
             'no_active_eap_mschapv2': {'ok': mschap_count == 0, 'active_mschapv2_users': mschap_count},
+            'no_active_legacy_non_pfs': {
+                'ok': non_pfs_total == 0,
+                'active_legacy_connections': legacy_conn_count,
+                'active_non_pfs_sites': non_pfs_site_count,
+            },
+            'app_fips_mode_enabled': {'ok': app_fips, 'value': '1' if app_fips else '0'},
+            'crypto_profile_fips': {'ok': prof_ok, 'value': prof},
         },
     }
 
@@ -488,8 +640,9 @@ def register(kind):
 
     def create(body: dict):
         from network import configuration_lock
-        with lock, configuration_lock():
+        with configuration_lock(), lock:
             before_ts = _snapshot_site_ts()
+            before_users = _snapshot_user_cidrs() if kind == 'policies' else None
             clean_body, cert_spec = _prepare_inline_cert(kind, body)
             data = validate(kind, clean_body, inline_cert_pending=bool(cert_spec))
             try:
@@ -511,6 +664,8 @@ def register(kind):
                     for u in rows('users'):
                         if u.get('allow_all_sites'):
                             _call_revoke('users', u['id'], row=u)
+                if kind == 'policies' and before_users is not None:
+                    _revoke_changed_users(before_users, _snapshot_user_cidrs())
                 if kind == 'routes':
                     if data.get('site_id'):
                         g_rows = rows('groups')
@@ -518,11 +673,12 @@ def register(kind):
                         for u in rows('users'):
                             if u.get('allow_all_sites') or data['site_id'] in effective_user_site_ids(u, g_rows, s_rows):
                                 _call_revoke('users', u['id'], row=u)
+                        _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                     else:
-                        for u in rows('users'):
-                            if u.get('enabled', True) and u.get('allow_vpc'):
-                                _call_revoke('users', u['id'], row=u)
-                _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
+                        # Local static route: non-disruptive CHILD_SA rekey only; never drop active S2S IKE SAs!
+                        _rekey_changed_sites(before_ts, after_ts)
+                else:
+                    _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                 audit('create', kind, ident, detail={'name': data.get('username') or data.get('name')})
                 db.commit()
                 return decorate(kind, public(dict(data, id=ident)))
@@ -532,8 +688,9 @@ def register(kind):
 
     def update(ident: int, body: dict):
         from network import configuration_lock
-        with lock, configuration_lock():
+        with configuration_lock(), lock:
             before_ts = _snapshot_site_ts()
+            before_users = _snapshot_user_cidrs() if kind == 'policies' else None
             previous = get(kind, ident)
             clean_body, cert_spec = _prepare_inline_cert(kind, body, previous)
             data = validate(kind, clean_body, previous, inline_cert_pending=bool(cert_spec))
@@ -568,22 +725,26 @@ def register(kind):
                     for u in rows('users'):
                         if ident in u.get('groups', []):
                             _call_revoke('users', u['id'], row=u)
+                elif kind == 'policies' and before_users is not None:
+                    _revoke_changed_users(before_users, _snapshot_user_cidrs())
                 elif kind == 'routes':
                     affected_sites = {s for s in (previous.get('site_id'), data.get('site_id')) if s is not None}
                     for sid in affected_sites:
                         if previous.get('destination_cidr') != data.get('destination_cidr') or previous.get('site_id') != data.get('site_id') or not data.get('enabled', True):
                             _call_revoke('sites', sid)
                             revoked_sites.add(sid)
-                    local_changed = (previous.get('site_id') is None) or (data.get('site_id') is None)
-                    if affected_sites or local_changed:
+                    if affected_sites:
                         g_rows = rows('groups')
                         s_rows = rows('sites')
                         for u in rows('users'):
-                            if (affected_sites and (u.get('allow_all_sites') or (affected_sites & effective_user_site_ids(u, g_rows, s_rows)))) or (
-                                local_changed and u.get('enabled', True) and u.get('allow_vpc')
-                            ):
+                            if u.get('allow_all_sites') or (affected_sites & effective_user_site_ids(u, g_rows, s_rows)):
                                 _call_revoke('users', u['id'], row=u)
-                _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
+                        _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
+                    else:
+                        # Pure local static route update: preserve active S2S IKE SAs via non-disruptive CHILD_SA rekey.
+                        _rekey_changed_sites(before_ts, after_ts)
+                if kind != 'routes':
+                    _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                 audit('update', kind, ident, detail={'name': data.get('username') or data.get('name')})
                 db.commit()
                 return decorate(kind, public(dict(data, id=ident)))
@@ -593,14 +754,16 @@ def register(kind):
 
     def delete(ident: int):
         from network import configuration_lock
-        with lock, configuration_lock():
+        with configuration_lock(), lock:
             before_ts = _snapshot_site_ts()
+            before_users = _snapshot_user_cidrs() if kind == 'policies' else None
             previous = get(kind, ident)
             _check_delete_references(kind, ident)
             try:
                 db.execute('DELETE FROM objects WHERE id=?', (ident,))
                 if kind in ('sites', 'users'):
                     delete_telemetry(kind, ident)
+                    _auto_revoke_bound_cert(previous, kind, ident)
                 changed_peers = []
                 if kind == 'sites':
                     changed_peers = detach_site_peers(ident)
@@ -617,6 +780,8 @@ def register(kind):
                     for u in rows('users'):
                         if u.get('allow_all_sites'):
                             _call_revoke('users', u['id'], row=u)
+                elif kind == 'policies' and before_users is not None:
+                    _revoke_changed_users(before_users, _snapshot_user_cidrs())
                 for pid in changed_peers:
                     _call_revoke('sites', pid)
                     revoked_sites.add(pid)
@@ -629,11 +794,12 @@ def register(kind):
                         for u in rows('users'):
                             if u.get('allow_all_sites') or previous['site_id'] in effective_user_site_ids(u, g_rows, s_rows):
                                 _call_revoke('users', u['id'], row=u)
+                        _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                     else:
-                        for u in rows('users'):
-                            if u.get('enabled', True) and u.get('allow_vpc'):
-                                _call_revoke('users', u['id'], row=u)
-                _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
+                        # Local static route deletion: non-disruptive CHILD_SA rekey only; never drop active S2S IKE SAs!
+                        _rekey_changed_sites(before_ts, after_ts)
+                else:
+                    _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                 audit('delete', kind, ident, detail={'name': previous.get('username') or previous.get('name')})
                 db.commit()
                 return {'deleted': True}
@@ -676,9 +842,9 @@ def authenticated_openapi():
 
 
 @app.get('/api/fips-status', dependencies=[Depends(require_readonly)])
-def fips_status():
+def fips_status(refresh: bool = Query(default=False)):
     """Honest runtime inspection of OS kernel, OpenSSL, strongSwan, Python cryptography, and app FIPS readiness."""
-    return _compute_fips_status()
+    return _compute_fips_status(refresh=refresh)
 
 
 @app.get('/api/ready', dependencies=[Depends(require_readonly)])
@@ -696,6 +862,15 @@ def readiness():
 
     from vici_client import ping_daemon
     sw_ok, sw_info = ping_daemon()
+    if sw_ok and not dry_run:
+        try:
+            import vpn as _vpn
+            if _vpn.CONF.exists() and not _vpn.eap_dynamic_available():
+                if 'auth = eap-dynamic' in _vpn.CONF.read_text():
+                    sw_ok = False
+                    sw_info = 'vpnaas.conf references unavailable eap-dynamic plugin'
+        except Exception:
+            pass
     checks['strongswan'] = {'ok': sw_ok, 'detail': sw_info}
 
     if dry_run:
@@ -720,6 +895,10 @@ def readiness():
             'server_present': srv['present'],
             'server_days_remaining': srv.get('days_remaining'),
         }
+
+    with lock:
+        collisions = detect_identity_collisions()
+    checks['identity_integrity'] = {'ok': len(collisions) == 0, 'collisions': collisions}
 
     all_ok = all(c['ok'] for c in checks.values())
     payload = {'ready': all_ok, 'status': 'READY' if all_ok else 'DEGRADED', 'checks': checks}
@@ -764,7 +943,8 @@ def gateway_metadata():
         'route_auto': os.environ.get('VPNAAS_ROUTE_AUTO') == '1',
         'counts': counts,
         'capabilities': {
-            'fips_ikev2_only': True,
+            'ikev2_only': True,
+            'fips_ikev2_only': fips_info['fips_compliant'],
             'split_tunnel_default': True,
             'golden_image_bootstrap': True,
             'ikev2_s2s_multisite': True,
@@ -850,7 +1030,10 @@ def overview():
         result = {k: len(rows(k)) for k in ['connections', 'users', 'policies', 'sites', 'groups', 'routes', 'certs']}
         result['enabled_connections'] = sum(r['enabled'] for r in rows('connections'))
         result['enabled_sites'] = sum(r.get('enabled', True) for r in rows('sites'))
-    result['vpn'] = vpn_status()
+    try:
+        result['vpn'] = vpn_status()
+    except HTTPException as exc:
+        result['vpn'] = {'available': False, 'detail': exc.detail}
     return result
 
 
@@ -889,36 +1072,26 @@ def _render_user_profile_response(ident: int, fmt: str, p12_passphrase: str, inc
         r_rows = rows('routes')
         p_rows = rows('policies')
         cert_row = get('certs', u['cert_id']) if u.get('cert_id') else None
-        audit(
-            'view_vault' if want_pw else 'download_profile',
-            'users',
-            ident,
-            detail={'format': fmt, 'include_password': want_pw},
-        )
-        db.commit()
 
     eff_cidrs = effective_user_cidrs(u, g_rows, s_rows, r_rows, policies=p_rows)
     eff_mode, _ = effective_user_policy(u, g_rows)
     if eff_mode != 'full' and not eff_cidrs:
         raise HTTPException(409, 'Akun tidak memiliki jaringan aktif (site/grup terkait sedang nonaktif)')
-    ca_pem = pki.ca_pem()
-    data = profiles.build_json_profile(
-        u, ca_pem, eff_cidrs, cert_row=cert_row, groups=g_rows, include_password=want_pw
-    )
-
-    if fmt == 'json':
-        return JSONResponse(
-            data,
-            headers={
-                'Cache-Control': 'no-store',
-                'Content-Disposition': f'attachment; filename="user-{ident}.json"',
-            },
-        )
 
     p12_bytes = None
     extra_headers = {}
+    ca_pem = pki.ca_pem()
     if fmt in ('mobileconfig', 'sswan') and cert_row and u.get('auth_method') in ('pubkey', 'eap-tls'):
         if cert_row.get('revoked'):
+            with lock:
+                audit(
+                    'download_profile',
+                    'users',
+                    ident,
+                    outcome='denied',
+                    detail={'format': fmt, 'reason': 'cert_revoked'},
+                )
+                db.commit()
             raise HTTPException(410, 'Sertifikat akun ini sudah dicabut (revoked)')
         if cert_row.get('cert_pem') and cert_row.get('private_key_pem'):
             eff_pass = p12_passphrase.strip() if p12_passphrase else ''
@@ -934,6 +1107,28 @@ def _render_user_profile_response(ident: int, fmt: str, p12_passphrase: str, inc
                 friendly_name=u['username'],
                 passphrase=eff_pass,
             )
+
+    with lock:
+        audit(
+            'view_vault' if want_pw else 'download_profile',
+            'users',
+            ident,
+            detail={'format': fmt, 'include_password': want_pw},
+        )
+        db.commit()
+
+    data = profiles.build_json_profile(
+        u, ca_pem, eff_cidrs, cert_row=cert_row, groups=g_rows, include_password=want_pw
+    )
+
+    if fmt == 'json':
+        return JSONResponse(
+            data,
+            headers={
+                'Cache-Control': 'no-store',
+                'Content-Disposition': f'attachment; filename="user-{ident}.json"',
+            },
+        )
 
     if fmt == 'mobileconfig':
         xml, fname = profiles.build_mobileconfig(data, p12_bytes=p12_bytes)
@@ -968,11 +1163,16 @@ def profile(
     format: Literal['json', 'mobileconfig', 'sswan', 'windows', 'manual'] = 'json',
     include_password: bool = Query(default=False),
     p12_passphrase: str = Query(default=''),
+    passphrase: str = Query(default=''),
     x_p12_passphrase: str = Header(default=''),
     principal: dict = Depends(require_operator),
 ):
-    eff_pass = x_p12_passphrase or p12_passphrase
-    return _render_user_profile_response(ident, format, eff_pass, include_password, principal)
+    if p12_passphrase or passphrase:
+        raise HTTPException(
+            422,
+            'Passphrase PKCS#12 tidak boleh dikirim lewat query string URL; gunakan header X-P12-Passphrase atau POST /api/users/{id}/profile',
+        )
+    return _render_user_profile_response(ident, format, x_p12_passphrase, include_password, principal)
 
 
 @app.post('/api/users/{ident}/profile')
@@ -1318,7 +1518,13 @@ def pki_certs_sign_csr(body: dict):
     with lock:
         san = check_cert_san_unique(raw_san)
         cert_pem, meta = pki.sign_csr(
-            csr_pem, name, san, target_type=target_type, validity_days=validity_days, no_expiration=no_exp
+            csr_pem,
+            name,
+            san,
+            target_type=target_type,
+            validity_days=validity_days,
+            no_expiration=no_exp,
+            existing_certs=rows('certs'),
         )
         record = {
             'name': name,
@@ -1344,6 +1550,14 @@ def _render_cert_bundle(ident: int, fmt: str, passphrase: str):
     with lock:
         cert = get('certs', ident)
         if cert.get('revoked') and fmt in ('key', 'p12', 'pem'):
+            audit(
+                'download_cert',
+                'certs',
+                ident,
+                outcome='denied',
+                detail={'format': fmt, 'name': cert['name'], 'reason': 'cert_revoked'},
+            )
+            db.commit()
             raise HTTPException(410, 'Sertifikat sudah dicabut (revoked); unduhan material kunci ditolak')
         if fmt in ('key', 'p12') and not cert.get('private_key_pem'):
             raise HTTPException(409, 'Sertifikat ditandatangani dari CSR; private key tidak disimpan di server')
@@ -1399,9 +1613,15 @@ def pki_certs_bundle(
     ident: int,
     format: Literal['pem', 'p12', 'crt', 'key'] = 'pem',
     passphrase: str = Query(default=''),
+    p12_passphrase: str = Query(default=''),
     x_p12_passphrase: str = Header(default=''),
 ):
-    return _render_cert_bundle(ident, format, x_p12_passphrase or passphrase)
+    if passphrase or p12_passphrase:
+        raise HTTPException(
+            422,
+            'Passphrase PKCS#12 tidak boleh dikirim lewat query string URL; gunakan header X-P12-Passphrase atau POST /api/pki/certs/{id}/bundle',
+        )
+    return _render_cert_bundle(ident, format, x_p12_passphrase)
 
 
 @app.post('/api/pki/certs/{ident}/bundle', dependencies=[Depends(require_operator)])
@@ -1426,7 +1646,7 @@ def pki_certs_revoke(ident: int):
     from network import configuration_lock
     from vpn import revoke as revoke_sa
 
-    with lock, configuration_lock():
+    with configuration_lock(), lock:
         cert = get('certs', ident)
         try:
             if not cert.get('revoked'):
@@ -1482,7 +1702,7 @@ def _redact_log(text: str) -> str:
     return _LOG_REDACT.sub(lambda m: f'{m.group(1)}=[REDACTED]' if m.group(2) else '[REDACTED]', text)
 
 
-@app.get('/api/logs', dependencies=[Depends(require_readonly)])
+@app.get('/api/logs', dependencies=[Depends(require_operator)])
 def service_logs(
     source: Literal['strongswan', 'api', 'reconcile', 'offload'] = 'strongswan',
     lines: int = Query(default=100, ge=1, le=500),
@@ -1494,6 +1714,9 @@ def service_logs(
         'offload': 'vpnaas-offload.service',
     }
     unit = unit_map[source]
+    with lock:
+        audit('view_logs', 'logs', None, detail={'source': source, 'lines': lines})
+        db.commit()
     if os.environ.get('VPNAAS_DRY_RUN') == '1':
         return {'source': source, 'unit': unit, 'lines': [], 'note': 'dry-run mode'}
     try:
@@ -1643,7 +1866,10 @@ def diagnostics_check(body: dict):
     enabled_gids = {g['id'] for g in all_groups if g.get('enabled', True)}
     vpc_nets = [ipaddress.IPv4Network(vc) for vc in vpc_cidrs(all_routes)]
     from pool import network as pool_network
+    from vpn import _gateway_host_nets
     vip_pool = pool_network()
+    gw_nets = _gateway_host_nets()
+    targets_gateway_host = any(target_net == gn for gn in gw_nets)
 
     policy_allowed = None
     policy_reason = 'no source specified'
@@ -1673,6 +1899,16 @@ def diagnostics_check(body: dict):
         if target_net.overlaps(vip_pool):
             policy_allowed = False
             policy_reason = 'Blocked by dataplane: C2S client-to-client pool traffic is dropped'
+        elif targets_gateway_host:
+            if matched_explicit and matched_explicit.get('action', 'allow') == 'deny':
+                policy_allowed = False
+                policy_reason = f"Blocked by deny policy '{matched_explicit['name']}'"
+            elif proto == 'icmp':
+                policy_allowed = True
+                policy_reason = 'Permitted by gateway input protection (ICMP echo-request only)'
+            else:
+                policy_allowed = False
+                policy_reason = 'Blocked by gateway input protection (chain input default-deny for IPsec traffic to gateway host)'
         elif matched_explicit and matched_explicit.get('action', 'allow') == 'deny':
             policy_allowed = False
             policy_reason = f"Blocked by deny policy '{matched_explicit['name']}'"
@@ -1716,7 +1952,17 @@ def diagnostics_check(body: dict):
                 matched_explicit = p
                 break
 
-        if matched_explicit:
+        if targets_gateway_host:
+            if matched_explicit and matched_explicit.get('action', 'allow') == 'deny':
+                policy_allowed = False
+                policy_reason = f"Blocked by deny policy '{matched_explicit['name']}'"
+            elif proto == 'icmp':
+                policy_allowed = True
+                policy_reason = 'Permitted by gateway input protection (ICMP echo-request only)'
+            else:
+                policy_allowed = False
+                policy_reason = 'Blocked by gateway input protection (chain input default-deny for IPsec traffic to gateway host)'
+        elif matched_explicit:
             if matched_explicit.get('action', 'allow') == 'deny':
                 policy_allowed = False
                 policy_reason = f"Blocked by deny policy '{matched_explicit['name']}'"
@@ -1751,6 +1997,23 @@ def diagnostics_check(body: dict):
                 ping_result = {'reachable': p.returncode == 0, 'output': p.stdout.strip()[-400:]}
             except Exception as exc:
                 ping_result = {'reachable': False, 'error': str(exc)}
+
+    with lock:
+        audit(
+            'diagnostics_check',
+            'diagnostics',
+            None,
+            detail={
+                'target': str(target_net),
+                'source_user_id': body.get('source_user_id'),
+                'source_site_id': body.get('source_site_id'),
+                'protocol': proto,
+                'port': port,
+                'ping': do_ping,
+                'allowed': policy_allowed,
+            },
+        )
+        db.commit()
 
     return {
         'target': str(target_net),

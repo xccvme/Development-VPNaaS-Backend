@@ -210,7 +210,7 @@ def render_swanctl(conn_name, child_name, site_label, local_id, local_subnets, r
 # VPNaaS Site-to-Site IPsec/IKEv2 Configuration
 # Vendor:   strongSwan (Linux — Debian / Ubuntu / RHEL)
 # Software: strongSwan 5.8+ / 6.x (swanctl / VICI, compatible up to 6.1.0)
-# IKE:      IKEv2 (FIPS 140-2/140-3 aligned)
+# IKE:      IKEv2 (NIST-approved IKEv2/IPsec presets)
 # Site:     "{site_label}"
 # Install:  Simpan ke /etc/swanctl/conf.d/{conn_name}.conf (chmod 600)
 #           Lalu jalankan: sudo swanctl --load-all
@@ -274,7 +274,7 @@ def render_ipsec_conf(conn_name, site_label, local_id, local_subnets, remote_sub
 # VPNaaS Site-to-Site IPsec/IKEv2 Configuration (Legacy Format)
 # Vendor:   strongSwan (Linux — Ubuntu / Debian / CentOS)
 # Software: strongSwan 5.5.1+ (legacy ipsec.conf / starter)
-# IKE:      IKEv2 (FIPS 140-2/140-3 aligned)
+# IKE:      IKEv2 (NIST-approved IKEv2/IPsec presets)
 # Site:     "{site_label}"
 # ==========================================================================
 
@@ -412,7 +412,7 @@ def render_script(site_id, conn_name, child_name, site_label, local_id, local_su
     else:
         nat_rule_tpl = '    ip saddr $R ip daddr $net oifname \\"$dev\\" masquerade'
         fwd_in = '    ip saddr $R ip daddr $L meta ipsec exists accept'
-        fwd_out = '    ip saddr $L ip daddr $R rt ipsec exists accept'
+        fwd_out = '    ip saddr $L ip daddr $R rt ipsec exists accept\n    ip saddr $L ip daddr $R drop'
         mss_in = '    ip saddr $R ip daddr $L meta ipsec exists tcp flags & (syn|rst) == syn tcp option maxseg size > $MSS tcp option maxseg size set $MSS'
         mss_out = '    ip saddr $L ip daddr $R rt ipsec exists tcp flags & (syn|rst) == syn tcp option maxseg size > $MSS tcp option maxseg size set $MSS'
         active_msg = 'AKTIF: $LOCAL_NETS <-> $REMOTE_NETS via hub $HUB'
@@ -674,6 +674,10 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
         f'# VPNaaS MikroTik RouterOS v7 - Site "{site_label}"',
         f'# Hub Gateway: {hub} | Local: {local_subnets} | Remote: {remote_subnets}',
         f'# RAHASIA: jaga file ini privat (berisi kredensial IPsec).',
+        *(
+            ['# PERINGATAN: RouterOS v7 tidak mendukung AES-GCM pada Phase 1 IKEv2; gunakan preset AES-CBC (mis. aes256-sha384-ecp384 atau aes256-sha256-modp2048) untuk peer MikroTik.']
+            if ike['is_gcm'] else []
+        ),
         '',
         f'/ip ipsec profile add name="{name}-prof" hash-algorithm={ike["mt_hash"]} enc-algorithm={ike["mt_enc"]} dh-group={ike["mt_dh"]} lifetime={ike_lifetime}s dpd-interval={dpd_delay}s dpd-maximum-failures=5 nat-traversal=yes',
         f'/ip ipsec proposal add name="{name}-prop" {esp["mt_esp"]} lifetime={esp_lifetime}s pfs-group={esp["mt_pfs"]}',
@@ -711,8 +715,7 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
                 )
     lines += [
         '',
-        '# Izinkan trafik masuk/forward dari tunnel IPsec & kecualikan dari FastTrack agar tidak ter-drop defconf',
-        f'/ip firewall filter add chain=input ipsec-policy=in,ipsec action=accept place-before=0 comment="{name}-ipsec-in"',
+        '# Izinkan trafik forward dari/ke tunnel IPsec (tanpa membuka chain=input manajemen router Winbox/SSH/API)',
         f'/ip firewall filter add chain=forward ipsec-policy=in,ipsec action=accept place-before=0 comment="{name}-ipsec-fwd-in"',
         f'/ip firewall filter add chain=forward ipsec-policy=out,ipsec action=accept place-before=0 comment="{name}-ipsec-fwd-out"',
         '# Jika RouterOS memakai rule FastTrack, pastikan rule fasttrack-connection menambahkan ipsec-policy=out,none (dan ipsec-policy=in,none).',

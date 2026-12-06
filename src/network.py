@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 
@@ -441,9 +442,28 @@ def _extract_site_blocks(conf_text):
     return found
 
 
+def _site_structural_key(block_text):
+    """Extract normalized structural tuple for a site-n-<id> block (ignores cosmetic formatting changes)."""
+    if not block_text:
+        return None
+    lts, rts = _extract_site_ts(block_text)
+    def _field(name):
+        m = re.search(rf'(?m)^\s*{name}\s*=\s*(.+)$', block_text)
+        return m.group(1).strip() if m else ''
+    return (
+        frozenset(lts),
+        frozenset(rts),
+        _field('remote_addrs'),
+        _field('proposals'),
+        _field('esp_proposals'),
+        _field('rekey_time'),
+        re.findall(r'(?m)^\s*(?:auth|id|certs)\s*=\s*(.+)$', block_text),
+    )
+
+
 def _site_block_requires_revoke(old_blk, new_blk) -> bool:
-    """Terminate an active site SA ONLY when that site's rendered TS/auth/crypto block actually changed."""
-    return (old_blk or '') != (new_blk or '')
+    """Terminate an active site SA ONLY when that site's parsed TS/auth/crypto parameters actually changed."""
+    return _site_structural_key(old_blk) != _site_structural_key(new_blk)
 
 
 def reconcile():
@@ -456,24 +476,25 @@ def reconcile():
     with configuration_lock():
         try:
             ensure_public_routing()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'[vpnaas-reconcile] ensure_public_routing failed: {exc}', file=sys.stderr, flush=True)
         conns, users, pols = rows('connections'), rows('users'), rows('policies')
         sites, groups, routes, certs = rows('sites'), rows('groups'), rows('routes'), rows('certs')
-        # Re-apply static routes so NIC flaps / networkd restarts never leave proto-188 routes missing.
+        # Re-apply static routes only when kernel state drifts (avoids noisy `ip route replace` every 5s).
         try:
-            routing.apply_routes(routes)
-        except Exception:
-            pass
+            if routing.routes_need_apply(routes):
+                routing.apply_routes(routes)
+        except Exception as exc:
+            print(f'[vpnaas-reconcile] apply_routes failed: {exc}', file=sys.stderr, flush=True)
         # Keep CRL fresh automatically before nextUpdate expires.
         try:
             pki.ensure_fresh_crl([c for c in certs if c.get('revoked')])
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f'[vpnaas-reconcile] ensure_fresh_crl failed: {exc}', file=sys.stderr, flush=True)
         # Keep swanctl.conf local_ts and peer certs in sync when private NICs attach/detach.
         if sites or users:
             try:
-                pki.sync_peer_certs(certs, active_cert_ids(users, sites))
+                pki.sync_peer_certs(certs, active_cert_ids(users, sites), prune=False)
                 rendered = render(conns, users, sites=sites, groups=groups, policies=pols, certs=certs, routes=routes)
                 old_conf = CONF.read_text() if CONF.exists() else ''
                 if old_conf != rendered:
@@ -488,10 +509,11 @@ def reconcile():
                         if sid in old_blocks and old_blocks[sid] != new_blk and _site_block_requires_revoke(old_blocks[sid], new_blk):
                             try:
                                 revoke('sites', sid)
-                            except Exception:
-                                pass
-            except Exception:
-                pass
+                            except Exception as exc:
+                                print(f'[vpnaas-reconcile] revoke site {sid} failed: {exc}', file=sys.stderr, flush=True)
+                pki.sync_peer_certs(certs, active_cert_ids(users, sites), prune=True)
+            except Exception as exc:
+                print(f'[vpnaas-reconcile] swanctl sync failed: {exc}', file=sys.stderr, flush=True)
         rules = firewall(conns, users, pols, sites=sites, groups=groups, routes=routes)
         path = Path('/opt/vpnaas/firewall.nft')
         exists = subprocess.run(['nft', 'list', 'table', 'inet', 'vpnaas'], capture_output=True).returncode == 0

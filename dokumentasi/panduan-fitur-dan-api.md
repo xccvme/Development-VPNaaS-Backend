@@ -1,6 +1,6 @@
 # Panduan Fitur & Referensi Lengkap REST API VPNaaS (v2.0)
 
-Dokumen ini merangkum penjelasan singkat setiap modul/tab pada **VPNaaS (IPsec/IKEv2 — FIPS 140-2/140-3 aligned)** beserta daftar lengkap endpoint REST API, query parameter, contoh request body JSON, dan penjelasan ringkas untuk integrasi Customer Portal maupun pengujian.
+Dokumen ini merangkum penjelasan singkat setiap modul/tab pada **VPNaaS (IPsec/IKEv2 — preset kriptografi NIST/FIPS; cek status kepatuhan runtime di `GET /api/fips-status`)** beserta daftar lengkap endpoint REST API, query parameter, contoh request body JSON, dan penjelasan ringkas untuk integrasi Customer Portal maupun pengujian.
 
 ---
 
@@ -19,7 +19,7 @@ Dokumen ini merangkum penjelasan singkat setiap modul/tab pada **VPNaaS (IPsec/I
 ## 1. Site-to-Site (S2S)
 
 **Apa itu Site-to-Site (S2S)?**  
-Koneksi VPN terenkripsi (**IPsec/IKEv2 FIPS**) yang menghubungkan jaringan LAN antar lokasi (kantor cabang, data center, atau cloud VPC) melalui VPNaaS Gateway Hub. Penambahan dilakukan secara bertahap (**Site-A → Site-N**). Secara default antar-site bersifat **terisolasi (default-deny)** dan hanya saling terhubung dua arah jika dipasangkan melalui `peer_sites` atau diizinkan lewat Firewall Rules. Mendukung autentikasi **PSK** maupun **X.509 Certificate (`pubkey`)**, perangkat di belakang NAT (`%any`, UDP 4500), serta **Zero-Touch IKEv2 Narrowing** untuk strongSwan.
+Koneksi VPN terenkripsi (**IPsec/IKEv2**) yang menghubungkan jaringan LAN antar lokasi (kantor cabang, data center, atau cloud VPC) melalui VPNaaS Gateway Hub. Penambahan dilakukan secara bertahap (**Site-A → Site-N**). Secara default antar-site bersifat **terisolasi (default-deny)** dan hanya saling terhubung dua arah jika dipasangkan melalui `peer_sites` atau diizinkan lewat Firewall Rules. Mendukung autentikasi **PSK** maupun **X.509 Certificate (`pubkey`)**, perangkat di belakang NAT (`%any`, UDP 4500), serta **Zero-Touch IKEv2 Narrowing** untuk strongSwan.
 
 ### Daftar Endpoint S2S
 

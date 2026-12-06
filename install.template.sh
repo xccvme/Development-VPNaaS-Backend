@@ -247,16 +247,20 @@ python3 /opt/vpnaas/backend/pool.py
 set -a
 . /etc/vpnaas/backend.env
 set +a
-# Allow eap-dynamic to honor client EAP-TLS NAK alongside EAP-MSCHAPv2 accounts.
-install -d -m 755 /etc/strongswan.d/charon
-cat > /etc/strongswan.d/charon/vpnaas-eap.conf <<'EAPCONF'
+# Only configure eap-dynamic when the host strongSwan actually ships the plugin (absent on Debian 13).
+if [[ -f /usr/lib/ipsec/plugins/libstrongswan-eap-dynamic.so ]]; then
+    install -d -m 755 /etc/strongswan.d/charon
+    cat > /etc/strongswan.d/charon/vpnaas-eap.conf <<'EAPCONF'
 eap-dynamic {
     load = yes
     prefer_user = yes
     preferred = mschapv2, tls
 }
 EAPCONF
-chmod 644 /etc/strongswan.d/charon/vpnaas-eap.conf
+    chmod 644 /etc/strongswan.d/charon/vpnaas-eap.conf
+else
+    rm -f /etc/strongswan.d/charon/vpnaas-eap.conf
+fi
 # Do not silently replace a partially missing PKI; require operator recovery.
 if [[ ! -e /var/lib/vpnaas/ca-key.pem && ! -e /etc/swanctl/x509ca/ca.pem && ! -e /etc/swanctl/private/server-key.pem && ! -e /etc/swanctl/x509/server.pem ]]; then
     /opt/vpnaas/backend/venv/bin/python -c "import sys; sys.path.insert(0,'/opt/vpnaas/backend'); import pki; pki.ensure_ca(); pki.rotate_server_cert()"

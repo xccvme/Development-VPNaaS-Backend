@@ -42,16 +42,16 @@ Klaim **FIPS 140-3 Validated** tidak dapat dicapai hanya dari kode aplikasi Pyth
 
 | # | Lapisan | Kondisi Non-FIPS Saat Ini | Target FIPS 140-3 Validated |
 |---|---|---|---|
-| **E1** | **OS & Linux Kernel** | Ubuntu 24.04 standar (`/proc/sys/crypto/fips_enabled = 0`) | **Ubuntu Pro FIPS** (`pro enable fips-updates`) atau **RHEL 9 / Rocky 9** (`fips-mode-setup --enable`) sehingga `/proc/sys/crypto/fips_enabled == 1` dan seluruh algoritma XFRM kernel memakai modul kernel tervalidasi CMVP. |
-| **E2** | **OpenSSL 3.x FIPS Provider** | Provider `default` saja | Aktifkan `fips = fips_sect` di `/etc/ssl/openssl.cnf` (`fips-updates` / RHEL FIPS) sehingga `openssl list -providers` menampilkan `fips` aktif. |
-| **E3** | **strongSwan Crypto Plugins** | Plugin built-in non-tervalidasi ikut dimuat (`aes`, `sha2`, `md4`, `des`, `gmp`, `curve25519`, `chacha20poly1305`) | Konfigurasi `/etc/strongswan.d/charon.conf` dengan allowlist ketat (`load_modular = yes`) sehingga **hanya** plugin `openssl` (yang memanggil OpenSSL FIPS provider) menangani kriptografi, dan plugin `md4`, `md5`, `des`, `rc2`, `sha1`, `blowfish`, `eap-mschapv2`, `xcbc`, `cmac` tidak dimuat. |
-| **E4** | **Python `cryptography` Wheel** | PyPI wheel membawa static OpenSSL sendiri (non-FIPS) | Gunakan paket distribusi sistem (`python3-cryptography` yang ter-link ke system OpenSSL FIPS provider) atau build wheel dengan `CRYPTOGRAPHY_DONT_BUILD_RUST` / shared OpenSSL FIPS. |
+| **E1** | **OS & Linux Kernel** | Debian 13 (trixie) standar (`/proc/sys/crypto/fips_enabled = 0`) | **Ubuntu Pro FIPS** (`pro enable fips-updates`) atau **RHEL 9 / Rocky 9** (`fips-mode-setup --enable`) sehingga `/proc/sys/crypto/fips_enabled == 1` dan seluruh algoritma XFRM kernel memakai modul kernel tervalidasi CMVP. |
+| **E2** | **OpenSSL 3.x FIPS Provider** | Provider `default` saja | Aktifkan `fips = fips_sect` dengan default property `fips=yes` di `/etc/ssl/openssl.cnf` (`fips-updates` / RHEL FIPS) sehingga `openssl list -providers` menampilkan `fips` aktif dan `openssl dgst -md5` ditolak. |
+| **E3** | **strongSwan Crypto Plugins** | Plugin built-in non-tervalidasi ikut dimuat (`aes`, `sha2`, `md4`, `des`, `gmp`, `curve25519`, `chapoly`) | Konfigurasi `/etc/strongswan.d/charon.conf` dengan `load_modular = no` dan daftar eksplisit `load = random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs8 pkcs12 pem openssl kernel-netlink socket-default vici updown eap-identity eap-tls` (tanpa plugin kripto built-in non-OpenSSL seperti `aes`, `sha2`, `md4`, `md5`, `des`, `gmp`, `hmac`, `gcm`, `eap-mschapv2`). |
+| **E4** | **Python `cryptography` Wheel** | PyPI wheel membawa static OpenSSL sendiri (non-FIPS) | Gunakan paket distribusi sistem (`python3-cryptography` yang ter-link ke system OpenSSL FIPS provider) atau build dari source terhadap shared OpenSSL FIPS (`pip install --no-binary cryptography cryptography`). |
 | **E5** | **Go UI Binary (`vpnaas-ui`)** | Build Go standar (`CGO_ENABLED=0`) | Build dengan Go FIPS 140-3 native cryptographic module (`GOFIPS140=v1.0.0 go build`, runtime `GODEBUG=fips140=only`) + TLS termination berbasis OpenSSL/Go FIPS. |
 | **E6** | **Key Protection (HSM / PKCS#11) & PQC** | Private key CA & server disimpan sebagai file `0600` di disk VM | Pindahkan kunci privat Root CA & server ke **HSM / KMS / PKCS#11** (strongSwan `pkcs11` plugin) dan rencanakan migrasi hybrid Post-Quantum Key Exchange (**ML-KEM-768/1024** di strongSwan 6.x / RFC 9370) mengikuti jadwal CNSA 2.0. |
 
 ### Verifikasi Cepat Menuju FIPS 140-3
 ```bash
-# Cek status 5-layer secara real-time di gateway:
-curl -s -H "X-API-Key: $(sudo cat /etc/vpnaas/api.key)" http://127.0.0.1:8000/api/fips-status | jq .
+# Cek status 7-layer secara real-time di gateway (tambahkan ?refresh=true untuk melewati cache 30s):
+curl -s -H "X-API-Key: $(sudo cat /etc/vpnaas/api.key)" "http://127.0.0.1:8000/api/fips-status?refresh=true" | jq .
 ```
-Semua 5 check (`kernel_fips_enabled`, `openssl_fips_provider`, `strongswan_fips_plugins`, `python_cryptography_fips`, `no_active_eap_mschapv2`) harus bernilai `"ok": true` sebelum sistem melaporkan `fips_compliant: true`.
+Semua 7 check (`kernel_fips_enabled`, `openssl_fips_provider`, `strongswan_fips_plugins`, `python_cryptography_fips`, `no_active_eap_mschapv2`, `app_fips_mode_enabled`, `crypto_profile_fips`) harus bernilai `"ok": true` sebelum sistem melaporkan `fips_compliant: true`.

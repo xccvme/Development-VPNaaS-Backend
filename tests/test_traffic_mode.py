@@ -120,7 +120,8 @@ def test_firewall_split_only_output_is_unchanged():
                 'ip saddr 172.31.201.0/24 ip daddr 10.10.7.0/24 oifname "ens8" snat to 10.10.7.14\n}\n}\n')
     text=firewall([], users, [])
     assert 'chain input { type filter hook input priority 0; policy accept;' in text
-    assert 'meta ipsec exists tcp dport { 22, 8000, 8080 } drop' in text
+    assert 'meta ipsec exists drop' in text
+    assert 'meta ipsec exists icmp type echo-request accept' in text
     before,rest=text.split('chain mss {',1)
     assert before+'chain forward {'+rest.split('chain forward {',1)[1] == expected
 

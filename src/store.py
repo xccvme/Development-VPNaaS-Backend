@@ -26,6 +26,10 @@ db.execute('''CREATE TABLE IF NOT EXISTS telemetry (
     last_remote_host TEXT,
     PRIMARY KEY (kind, resource_id)
 )''')
+db.execute('''CREATE TABLE IF NOT EXISTS meta (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+)''')
 init_tokens_table(db)
 
 SCHEMA_VERSION=5
@@ -101,9 +105,25 @@ def fips_mode()->bool:
 
 def crypto_profile()->str:
     raw=os.environ.get('VPNAAS_CRYPTO_PROFILE','').strip().lower()
+    if fips_mode():
+        return 'cnsa' if raw=='cnsa' else 'fips'
     if raw in ('compat','fips','cnsa'):
         return raw
-    return 'fips' if fips_mode() else 'compat'
+    return 'compat'
+
+
+def next_crl_number_db(min_next:int=1)->int:
+    """Monotonically allocate and persist RFC 5280 CRLNumber in SQLite meta table."""
+    with lock:
+        was_in_tx=db.in_transaction
+        db.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)')
+        row=db.execute("SELECT v FROM meta WHERE k='crl_number'").fetchone()
+        cur=int(row[0]) if row and str(row[0]).isdigit() else 0
+        nxt=max(cur+1,int(min_next or 1))
+        db.execute("INSERT INTO meta(k,v) VALUES('crl_number',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",(str(nxt),))
+        if not was_in_tx:
+            db.commit()
+        return nxt
 
 
 def esp_has_pfs(token:str)->bool:
@@ -337,6 +357,7 @@ def migrate(conn):
         last_remote_host TEXT,
         PRIMARY KEY (kind, resource_id)
     )''')
+    conn.execute('CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)')
     ensure_audit_columns(conn)
     if conn.execute('PRAGMA user_version').fetchone()[0]>=SCHEMA_VERSION:return
     for ident,body in conn.execute("SELECT id,body FROM objects WHERE kind='users'").fetchall():
@@ -531,8 +552,8 @@ def _check_id_list(value,kind,label,max_items=32):
     return out
 
 
-def check_cert_san_unique(san:str,exclude_cert_id=None):
-    """Ensure active certificate SANs are globally unique (case-insensitive) and never collide with gateway IPs/server SANs."""
+def check_cert_san_unique(san:str,exclude_cert_id=None,exclude_owner=None):
+    """Ensure active certificate SANs are globally unique (case-insensitive) across certs, users, sites, connections, and gateway IPs."""
     import pki
     norm_san=pki.validate_san(san)
     cf=norm_san.casefold()
@@ -545,6 +566,8 @@ def check_cert_san_unique(san:str,exclude_cert_id=None):
             srv_sans={str(x).casefold() for x in (srv.get('san_ips') or [])+(srv.get('san_dns') or [])+(srv.get('san_emails') or [])}
             if cf in srv_sans:
                 raise HTTPException(422,'SAN sertifikat tidak boleh sama dengan SAN sertifikat server')
+    except HTTPException:
+        raise
     except Exception:
         pass
     for c in rows('certs'):
@@ -554,6 +577,27 @@ def check_cert_san_unique(san:str,exclude_cert_id=None):
             continue
         if (c.get('san') or '').casefold()==cf:
             raise HTTPException(409,f"SAN '{norm_san}' sudah dipakai oleh sertifikat aktif lain")
+    ex_kind,ex_id=(exclude_owner if exclude_owner else (None,None))
+    for u in rows('users'):
+        if ex_kind=='users' and u['id']==ex_id:
+            continue
+        if exclude_cert_id is not None and u.get('cert_id')==exclude_cert_id:
+            continue
+        if (u.get('username') or '').casefold()==cf:
+            raise HTTPException(409,f"SAN '{norm_san}' bentrok dengan username akun C2S '{u['username']}'")
+    for s in rows('sites'):
+        if ex_kind=='sites' and s['id']==ex_id:
+            continue
+        if exclude_cert_id is not None and s.get('cert_id')==exclude_cert_id:
+            continue
+        if (s.get('ike_id') or '').casefold()==cf:
+            raise HTTPException(409,f"SAN '{norm_san}' bentrok dengan IKE ID site '{s['name']}'")
+    for conn in rows('connections'):
+        if ex_kind=='connections' and conn['id']==ex_id:
+            continue
+        c_ids=[conn.get('remote_id')] + [(conn.get(side) or {}).get('id') for side in SITES]
+        if any(cid and str(cid).casefold()==cf for cid in c_ids):
+            raise HTTPException(409,f"SAN '{norm_san}' bentrok dengan IKE ID koneksi '{conn['name']}'")
     return norm_san
 
 
@@ -761,8 +805,8 @@ def site_address(value):
     return value.lower()
 
 
-def _all_taken_ike_ids(exclude_kind=None,exclude_id=None):
-    """Return casefolded set of all IKE/remote IDs across connections and sites."""
+def _all_taken_ike_ids(exclude_kind=None,exclude_id=None,exclude_cert_id=None):
+    """Return casefolded set of all IKE/peer/user/active-cert identities across connections, sites, users, and active certs."""
     taken=set()
     for r in rows('connections'):
         if exclude_kind=='connections' and r['id']==exclude_id:continue
@@ -773,7 +817,54 @@ def _all_taken_ike_ids(exclude_kind=None,exclude_id=None):
     for r in rows('sites'):
         if exclude_kind=='sites' and r['id']==exclude_id:continue
         if r.get('ike_id'):taken.add(str(r['ike_id']).casefold())
+    for r in rows('users'):
+        if exclude_kind=='users' and r['id']==exclude_id:continue
+        if r.get('username'):taken.add(str(r['username']).casefold())
+    for c in rows('certs'):
+        if c.get('revoked'):continue
+        if exclude_cert_id is not None and c['id']==exclude_cert_id:continue
+        if c.get('san'):taken.add(str(c['san']).casefold())
     return taken
+
+
+def detect_identity_collisions():
+    """Scan existing DB for any legacy case-insensitive duplicate identities across users/sites/connections/active certs."""
+    seen={}
+    collisions=[]
+    owner_cert_ids={}
+    for kind,field in (('users','username'),('sites','ike_id')):
+        for r in rows(kind):
+            val=r.get(field)
+            if not val:continue
+            cf=str(val).casefold()
+            label=f"{kind}:{r['id']}({val})"
+            if r.get('cert_id'):
+                owner_cert_ids[r['cert_id']]=cf
+            if cf in seen:
+                collisions.append(f"{seen[cf]} <-> {label}")
+            else:
+                seen[cf]=label
+    for r in rows('connections'):
+        ids=[(r.get('remote_id'),'remote_id')] + [((r.get(side) or {}).get('id'),side) for side in SITES]
+        for val,slot in ids:
+            if not val:continue
+            cf=str(val).casefold()
+            label=f"connections:{r['id']}.{slot}({val})"
+            if cf in seen:
+                collisions.append(f"{seen[cf]} <-> {label}")
+            else:
+                seen[cf]=label
+    for c in rows('certs'):
+        if c.get('revoked') or not c.get('san'):continue
+        cf=str(c['san']).casefold()
+        if owner_cert_ids.get(c['id'])==cf:
+            continue
+        label=f"certs:{c['id']}({c['san']})"
+        if cf in seen:
+            collisions.append(f"{seen[cf]} <-> {label}")
+        else:
+            seen[cf]=label
+    return collisions
 
 
 def _legacy_connection_remote_nets(exclude_conn_id=None):
@@ -806,6 +897,8 @@ def validate_hub(body,old):
     data['topology']='hub'
     data.setdefault('enabled',True)
     if type(data['enabled']) is not bool:raise HTTPException(422,'enabled harus boolean')
+    if fips_mode() and data['enabled']:
+        raise HTTPException(422,'Koneksi legacy non-PFS (/api/connections) tidak diizinkan saat VPNAAS_FIPS_MODE=1; gunakan /api/sites dengan PFS')
     try:data['name']=safe(data.get('name'))
     except ValueError:raise HTTPException(422,'name wajib: 1-128 karakter A-Z a-z 0-9 _ @ . : -')
     gw_ips=_gateway_host_ips()
@@ -843,18 +936,29 @@ def validate_hub(body,old):
     except Exception:pool=None
     if pool and any(n.overlaps(pool) for n in all_hub_nets):
         raise HTTPException(422,'subnets tidak boleh overlap dengan pool VIP C2S')
-    all_routes=rows('routes')
-    for s in rows('sites'):
-        snets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(s,all_routes)]
-        if any(a.overlaps(b) for a in all_hub_nets for b in snets):
-            raise HTTPException(422,f"subnets overlap dengan site '{s['name']}'")
     if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in rows('connections')):
         raise HTTPException(409,'Name already exists')
     ida,idb=data['site_a']['id'].casefold(),data['site_b']['id'].casefold()
     taken=_all_taken_ike_ids('connections',old.get('id'))
     gw_cf={ip.casefold() for ip in gw_ips}
     if ida==idb or {ida,idb}&taken or {ida,idb}&gw_cf:
-        raise HTTPException(422,'ID site harus unik (case-insensitive) di semua koneksi dan berbeda dari ID hub')
+        raise HTTPException(422,'ID site harus unik (case-insensitive) di semua koneksi/site/akun dan berbeda dari ID hub')
+    for ln in gateway_lan_nets():
+        if any(n.overlaps(ln) for n in all_hub_nets):
+            raise HTTPException(422,f'subnets tidak boleh overlap dengan VPC/LAN gateway ({ln})')
+    all_routes=rows('routes')
+    for r in all_routes:
+        if r.get('site_id') is None and r.get('destination_cidr'):
+            rn=ipaddress.IPv4Network(r['destination_cidr'])
+            if any(n.overlaps(rn) for n in all_hub_nets):
+                raise HTTPException(422,f"subnets overlap dengan static route lokal '{r['name']}' ({rn})")
+    for s in rows('sites'):
+        snets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(s,all_routes)]
+        if any(a.overlaps(b) for a in all_hub_nets for b in snets):
+            raise HTTPException(422,f"subnets overlap dengan site '{s['name']}'")
+    for cname,cnets in _legacy_connection_remote_nets(exclude_conn_id=old.get('id')):
+        if any(a.overlaps(b) for a in all_hub_nets for b in cnets):
+            raise HTTPException(422,f"subnets overlap dengan koneksi S2S '{cname}'")
     return data
 
 
@@ -882,6 +986,8 @@ def validate_site(body,old,inline_cert_pending=False):
         if 'psk' not in data:data['psk']=secrets.token_urlsafe(24)
         if not isinstance(data['psk'],str) or not HUB_PSK.fullmatch(data['psk']):
             raise HTTPException(422,'psk harus 12-128 karakter aman (tanpa spasi, kutip, backslash, atau kurung kurawal)')
+        if fips_mode() and len(data['psk'])<16:
+            raise HTTPException(422,'psk minimal 16 karakter saat VPNAAS_FIPS_MODE=1')
         data.pop('cert_id',None)
     else:
         if not inline_cert_pending:
@@ -953,11 +1059,16 @@ def validate_site(body,old,inline_cert_pending=False):
             if any(n.overlaps(rn) for n in my_nets):
                 raise HTTPException(422,f"subnets overlap dengan static route lokal '{r['name']}' ({rn})")
     all_sites=rows('sites')
+    peered_set=set(peer_sites)
     for other in all_sites:
         if other['id']==old.get('id'):continue
         other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,all_routes)]
         if any(a.overlaps(b) for a in my_nets for b in other_nets):
             raise HTTPException(422,f"subnets overlap dengan site '{other['name']}'")
+        if other.get('local_ts') and other['id'] not in peered_set and (old.get('id') not in other.get('peer_sites',[])):
+            other_lts=[ipaddress.IPv4Network(x) for x in ts_split(other['local_ts'])]
+            if any(a.overlaps(b) for a in my_nets for b in other_lts):
+                raise HTTPException(422,f"subnets overlap dengan local_ts eksplisit site lain yang tidak di-peer ('{other['name']}')")
     for cname,cnets in _legacy_connection_remote_nets():
         if any(a.overlaps(b) for a in my_nets for b in cnets):
             raise HTTPException(422,f"subnets overlap dengan koneksi S2S '{cname}'")
@@ -981,10 +1092,10 @@ def validate_site(body,old,inline_cert_pending=False):
 
     if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in all_sites):
         raise HTTPException(409,'Name already exists')
-    taken=_all_taken_ike_ids('sites',old.get('id'))
+    taken=_all_taken_ike_ids('sites',old.get('id'),exclude_cert_id=data.get('cert_id'))
     gw_cf={ip.casefold() for ip in gw_ips}
     if data['ike_id'].casefold() in taken or data['ike_id'].casefold() in gw_cf:
-        raise HTTPException(422,'ike_id harus unik (case-insensitive) di semua site/koneksi dan berbeda dari ID hub')
+        raise HTTPException(422,'ike_id harus unik (case-insensitive) di semua site/koneksi/akun dan berbeda dari ID hub')
     return data
 
 
@@ -1034,7 +1145,10 @@ def validate_route(body,old):
         dst=cidr(data['destination_cidr'])
         dst_net=ipaddress.IPv4Network(dst)
     except Exception:raise HTTPException(422,'destination_cidr harus CIDR IPv4 valid')
-    _check_forbidden_net(dst_net,'destination_cidr',min_prefix=2)
+    _check_forbidden_net(dst_net,'destination_cidr',min_prefix=8)
+    for gip in _gateway_host_ips():
+        if dst_net.overlaps(ipaddress.IPv4Network(gip+'/32')):
+            raise HTTPException(422,'destination_cidr tidak boleh memuat IP gateway sendiri')
     from pool import network as pool_network
     try:pool=pool_network()
     except Exception:pool=None
@@ -1185,8 +1299,18 @@ def validate_policy(body,old):
             raise HTTPException(422,'Invalid fields; credentials must be 8-128 safe printable characters')
         if dst_net.prefixlen==0:
             raise HTTPException(422,'destination_cidr tidak boleh 0.0.0.0/0')
-        if action=='allow' and dst_net.prefixlen<8:
-            raise HTTPException(422,'destination_cidr untuk policy allow minimal prefix /8')
+        if action=='allow':
+            if dst_net.prefixlen<8:
+                raise HTTPException(422,'destination_cidr untuk policy allow minimal prefix /8')
+            from pool import network as pool_network
+            try:pool=pool_network()
+            except Exception:pool=None
+            if pool and dst_net.overlaps(pool):
+                raise HTTPException(422,'destination_cidr policy allow tidak boleh overlap dengan pool VIP C2S')
+            if source_type in ('user','group'):
+                _validate_c2s_allowed_cidrs([dst_c],label='destination_cidr')
+            else:
+                _check_forbidden_net(dst_net,'destination_cidr',min_prefix=8)
         data['destination_cidr']=dst_c
         data.pop('destination_ref',None)
     elif dest_type=='site':
@@ -1268,6 +1392,8 @@ def validate(kind,body,old=None,inline_cert_pending=False):
         data.setdefault('enabled',True)
         if type(data['enabled']) is not bool:raise ValueError()
         if kind=='connections':
+            if fips_mode() and data['enabled']:
+                raise HTTPException(422,'Koneksi legacy non-PFS (/api/connections) tidak diizinkan saat VPNAAS_FIPS_MODE=1; gunakan /api/sites dengan PFS')
             data['name']=safe(data['name'])
             data['remote_address']=str(ipaddress.IPv4Address(data['remote_address']))
             if data['remote_address'] in gw_ips:
@@ -1294,7 +1420,7 @@ def validate(kind,body,old=None,inline_cert_pending=False):
                 raise HTTPException(422,'username tidak boleh sama dengan IP gateway')
             data.setdefault('auth_method','eap-mschapv2')
             if data['auth_method']=='eap-mschapv2':
-                if fips_mode():
+                if fips_mode() and (data['enabled'] or not old.get('id')):
                     raise HTTPException(422,'auth_method eap-mschapv2 tidak diizinkan saat VPNAAS_FIPS_MODE=1; gunakan eap-tls atau pubkey')
                 data.pop('cert_id',None)
                 if not data.get('password'):
@@ -1347,4 +1473,8 @@ def validate(kind,body,old=None,inline_cert_pending=False):
     unique='username' if kind=='users' else 'name'
     if any(x[unique].casefold()==data[unique].casefold() and x['id']!=old.get('id') for x in rows(kind)):
         raise HTTPException(409,'Name already exists')
+    if kind=='users':
+        taken_ids=_all_taken_ike_ids('users',old.get('id'),exclude_cert_id=data.get('cert_id'))
+        if data['username'].casefold() in taken_ids:
+            raise HTTPException(422,'username bentrok dengan identitas site/koneksi/sertifikat lain (case-insensitive)')
     return data

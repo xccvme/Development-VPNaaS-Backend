@@ -10,6 +10,12 @@ SITE_A = dict(name='Kantor A', address='198.51.100.20', subnets='10.10.7.0/24', 
 SITE_B = dict(name='Kantor B', subnets='172.16.1.0/24, 10.221.61.0/24,10.221.61.0/24')
 
 
+@pytest.fixture(autouse=True)
+def _hub_gateway_lan(monkeypatch):
+    # Gateway VPC LAN distinct from SITE_A's spoke subnet (10.10.7.0/24).
+    monkeypatch.setenv('VPNAAS_LAN_CIDR', '172.16.50.0/24')
+
+
 def client():
     return TestClient(app, headers=H)
 

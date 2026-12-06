@@ -73,7 +73,7 @@ def _client_crypto_params():
 
 def build_json_profile(user, ca_pem: str, eff_cidrs: list, cert_row=None, groups=None, include_password: bool = False) -> dict:
     from vpn import vip, full_dns, public_ip
-    from store import effective_user_policy
+    from store import crypto_profile, effective_user_policy
     mode, _ = effective_user_policy(user, groups=groups)
     srv = os.environ.get('VPNAAS_PUBLIC_IP') or public_ip()
     auth_method = user.get('auth_method', 'eap-mschapv2')
@@ -81,6 +81,7 @@ def build_json_profile(user, ca_pem: str, eff_cidrs: list, cert_row=None, groups
         'username': user['username'],
         'auth_method': auth_method,
         'traffic_mode': mode,
+        'crypto_profile': crypto_profile(),
         'server': srv,
         'server_id': srv,
         'virtual_ip': vip(user),

@@ -1,12 +1,14 @@
 # Panduan REST API VPNaaS
 
-Panduan ini adalah referensi API backend yang otoritatif. Backend mengelola IKEv2 strongSwan (C2S EAP-MSCHAPv2 dan S2S PSK), SQLite, dan firewall nftables pada satu gateway. Belum ada RBAC, multi-tenant, atau engine OpenVPN/WireGuard. Satu API key memberi akses administratif penuh, termasuk pengambilan password akun.
+> **Catatan v2.0**: Backend VPNaaS v2.0 mendukung **Token RBAC** (`readonly`, `operator`, `admin` via `X-API-Key` atau `Authorization: Bearer`), Multi-Site S2S (`/api/sites`), C2S `eap-mschapv2` / `eap-tls` / `pubkey` (`/api/users`), Groups (`/api/groups`), Static Routes (`/api/routes`), Granular ACL (`/api/policies`), PKI/CSR/CRL (`/api/pki/*`), Readiness (`/api/ready`), FIPS Status (`/api/fips-status`), Diagnostics (`/api/diagnostics/check`), dan Backup Export/Import (`/api/backup/*`). Skema OpenAPI terotentikasi tersedia di `GET /api/openapi.json` (rute publik `/docs` dan `/openapi.json` dinonaktifkan secara default kecuali `VPNAAS_PUBLIC_DOCS=1`). Password tidak disertakan di respons profil JSON secara default (kecuali `include_password=true` dengan role `admin`), dan passphrase PKCS#12 hanya diterima lewat header `X-P12-Passphrase` atau body `POST` (ditolak dengan `422` bila dikirim di query string URL).
+
+Panduan di bawah merinci operasi inti serta konvensi payload untuk integrasi API.
 
 ## 1. Menjalankan API setelah instalasi
 
 `install.sh` memasang aplikasi dan venv di `/opt/vpnaas/backend`, DB di `/var/lib/vpnaas/data.sqlite3`, konfigurasi di `/etc/vpnaas/backend.env`, serta API key root-only mode `0600` di `/etc/vpnaas/api.key`. Installer mengaktifkan service saat boot dan menunggu HTTP health berhasil. Tidak perlu menjalankan Uvicorn manual.
 
-Unit `vpnaas-api.service` berjalan sebagai root karena mengendalikan IPsec/nftables. Wrapper `run` membaca API key; `EnvironmentFile` memuat konfigurasi gateway. `ExecStartPre` menerapkan konfigurasi VPN sebelum Uvicorn mendengarkan **hanya `127.0.0.1:8000`**, dengan access log dimatikan. `Restart=always`, jeda restart 3 detik, dan stdout/stderr ke journald.
+Unit `vpnaas-api.service` berjalan sebagai root karena mengendalikan IPsec/nftables. Wrapper `run` membaca API key; `EnvironmentFile` memuat konfigurasi gateway. `ExecStartPre` menerapkan konfigurasi VPN sebelum Uvicorn mendengarkan alamat `VPNAAS_API_BIND` (default `0.0.0.0:8000` untuk integrasi Customer Portal / Dev UI di balik Cloud Security Group; set `VPNAAS_API_BIND=127.0.0.1` bila hanya ingin bind lokal), dengan access log dimatikan. `Restart=always`, jeda restart 3 detik, dan stdout/stderr ke journald.
 
 ```bash
 sudo systemctl start vpnaas-api.service
@@ -42,11 +44,11 @@ else
 fi
 ```
 
-Health hanya membuktikan proses HTTP dan autentikasi bekerja, **bukan** kesiapan LAN, daemon IPsec, atau tunnel. Periksa `/api/status`, route privat, dan trafik nyata untuk itu. Tidak ada endpoint `/ready`, `/metrics`, atau start/restart service lewat REST.
+Health hanya membuktikan proses HTTP dan autentikasi bekerja, **bukan** kesiapan LAN, daemon IPsec, atau tunnel. Gunakan `GET /api/ready` untuk deep readiness check (DB, strongSwan, nftables, PKI, integritas identitas) serta `/api/status` dan `/api/fips-status` untuk pemeriksaan runtime lengkap.
 
 ### Mengakses dari komputer lain
 
-Jangan membuka port 8000 ke internet atau mengganti bind ke `0.0.0.0`. Pilihan paling sederhana: SSH ke gateway, lalu jalankan seluruh contoh di sana. Untuk akses HTTP dari workstation, buat tunnel pada terminal pertama (ganti nama host dengan alias SSH yang sudah dikonfigurasi):
+Jangan membuka port 8000 secara bebas ke publik (`0.0.0.0/0`). Bila Customer Portal atau workstation manajemen mengakses langsung melalui jaringan internal/VPC, batasi akses port `8000` secara ketat pada Cloud Security Group khusus IP yang diizinkan (dan gunakan reverse proxy TLS/mTLS untuk produksi). Untuk lingkungan paling ketat, set `VPNAAS_API_BIND=127.0.0.1` di `/etc/vpnaas/backend.env` dan akses lewat SSH tunnel:
 
 ```bash
 GATEWAY_SSH=vpnaas-gateway

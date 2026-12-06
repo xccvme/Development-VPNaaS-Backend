@@ -184,6 +184,7 @@ table inet $TABLE {{
     type filter hook forward priority filter; policy accept;
     ip saddr $R ip daddr $L meta ipsec exists accept
     ip saddr $L ip daddr $R rt ipsec exists accept
+    ip saddr $L ip daddr $R drop
   }}
   chain mss {{
     type filter hook forward priority mangle; policy accept;

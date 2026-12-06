@@ -406,6 +406,10 @@ def _resolve_leaf_expiry(validity_days, no_expiration: bool) -> datetime.datetim
 
 def _sign_leaf_public_key(ca_key, ca_cert, public_key, common_name: str, san: str, target_type: str, not_after: datetime.datetime) -> bytes:
     now = _now_utc()
+    # Clamp regular expiring leaf certs to the CA's own notAfter (leave explicit RFC 5280 no_expiration sentinel untouched).
+    ca_not_after = ca_cert.not_valid_after_utc
+    if not_after < NO_EXPIRATION_UTC and not_after > ca_not_after:
+        not_after = ca_not_after
     ekus = [ExtendedKeyUsageOID.CLIENT_AUTH]
     if target_type == 'site':
         ekus.append(ExtendedKeyUsageOID.SERVER_AUTH)
@@ -424,7 +428,7 @@ def _sign_leaf_public_key(ca_key, ca_cert, public_key, common_name: str, san: st
                 content_commitment=False,
                 key_encipherment=isinstance(public_key, rsa.RSAPublicKey),
                 data_encipherment=False,
-                key_agreement=isinstance(public_key, ec.EllipticCurvePublicKey),
+                key_agreement=False,
                 key_cert_sign=False,
                 crl_sign=False,
                 encipher_only=False,
@@ -460,11 +464,29 @@ def issue_leaf_cert(common_name: str, san: str, target_type: str = 'user', valid
     return cert_pem_bytes.decode('utf-8'), key_pem_bytes.decode('utf-8'), meta
 
 
-def sign_csr(csr_pem: str, common_name: str, san: str, target_type: str = 'user', validity_days: int = 365, no_expiration: bool = False):
+def public_key_spki_der(pub_key) -> bytes:
+    """Return canonical DER SubjectPublicKeyInfo bytes for public-key reuse comparison."""
+    return pub_key.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
+
+def sign_csr(
+    csr_pem: str,
+    common_name: str,
+    san: str,
+    target_type: str = 'user',
+    validity_days: int = 365,
+    no_expiration: bool = False,
+    existing_certs: list = None,
+):
     """Sign a client-generated PEM CSR without ever creating or storing the private key on the server."""
     san = validate_san(san)
     not_after = _resolve_leaf_expiry(validity_days, bool(no_expiration))
-    if not isinstance(csr_pem, str) or 'BEGIN CERTIFICATE REQUEST' not in csr_pem:
+    if not isinstance(csr_pem, str) or (
+        'BEGIN CERTIFICATE REQUEST' not in csr_pem and 'BEGIN NEW CERTIFICATE REQUEST' not in csr_pem
+    ):
         raise HTTPException(422, 'csr_pem harus berupa PEM Certificate Signing Request yang valid')
     try:
         csr = x509.load_pem_x509_csr(csr_pem.encode('utf-8'))
@@ -475,13 +497,37 @@ def sign_csr(csr_pem: str, common_name: str, san: str, target_type: str = 'user'
     pub_key = csr.public_key()
     _validate_public_key_strength(pub_key, label='CSR public key')
     ca_key, ca_cert = ensure_ca()
+    csr_spki = public_key_spki_der(pub_key)
+    if csr_spki == public_key_spki_der(ca_cert.public_key()):
+        raise HTTPException(409, 'Public key CSR tidak boleh sama dengan kunci CA gateway')
+    srv_p = server_cert_path()
+    if srv_p.exists():
+        try:
+            srv_cert = x509.load_pem_x509_certificate(srv_p.read_bytes())
+            if csr_spki == public_key_spki_der(srv_cert.public_key()):
+                raise HTTPException(409, 'Public key CSR tidak boleh sama dengan kunci sertifikat server gateway')
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    for existing in (existing_certs or []):
+        if existing.get('revoked') or not existing.get('cert_pem'):
+            continue
+        try:
+            ecert = x509.load_pem_x509_certificate(existing['cert_pem'].encode('utf-8'))
+            if csr_spki == public_key_spki_der(ecert.public_key()):
+                raise HTTPException(409, 'Public key CSR sudah dipakai oleh sertifikat aktif lain; buat keypair baru')
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     cert_pem_bytes = _sign_leaf_public_key(ca_key, ca_cert, pub_key, common_name, san, target_type, not_after)
     meta = cert_metadata(cert_pem_bytes)
     return cert_pem_bytes.decode('utf-8'), meta
 
 
-def sync_peer_certs(certs_rows: list, active_cert_ids: set):
-    """Write pinned per-peer X.509 leaf certificates to swanctl x509/peer-<id>.pem and prune stale ones."""
+def sync_peer_certs(certs_rows: list, active_cert_ids: set, prune: bool = True):
+    """Write pinned per-peer X.509 leaf certificates to swanctl x509/peer-<id>.pem and optionally prune stale ones."""
     x509_dir = swanctl_dir() / 'x509'
     x509_dir.mkdir(parents=True, exist_ok=True)
     by_id = {c['id']: c for c in (certs_rows or [])}
@@ -496,23 +542,33 @@ def sync_peer_certs(certs_rows: list, active_cert_ids: set):
         if not target.exists() or target.read_bytes() != data:
             _atomic_bytes(target, data, mode=0o644)
         kept.add(fname)
-    for existing in x509_dir.glob('peer-*.pem'):
-        if existing.name not in kept:
-            try:
-                existing.unlink()
-            except OSError:
-                pass
+    if prune:
+        for existing in x509_dir.glob('peer-*.pem'):
+            if existing.name not in kept:
+                try:
+                    existing.unlink()
+                except OSError:
+                    pass
 
 
 def build_pkcs12(cert_pem: str, key_pem: str, ca_cert_pem: str, friendly_name: str, passphrase: str = '') -> bytes:
     cert = x509.load_pem_x509_certificate(cert_pem.encode('utf-8'))
     key = serialization.load_pem_private_key(key_pem.encode('utf-8'), password=None)
     cas = [x509.load_pem_x509_certificate(ca_cert_pem.encode('utf-8'))] if ca_cert_pem else None
-    enc = (
-        serialization.BestAvailableEncryption(passphrase.encode('utf-8'))
-        if passphrase
-        else serialization.NoEncryption()
-    )
+    if passphrase:
+        pw_bytes = passphrase.encode('utf-8')
+        try:
+            enc = (
+                serialization.PrivateFormat.PKCS12.encryption_builder()
+                .kdf_rounds(200000)
+                .key_cert_algorithm(pkcs12.PBES.PBESv2SHA256AndAES256CBC)
+                .hmac_hash(hashes.SHA256())
+                .build(pw_bytes)
+            )
+        except Exception:
+            enc = serialization.BestAvailableEncryption(pw_bytes)
+    else:
+        enc = serialization.NoEncryption()
     return pkcs12.serialize_key_and_certificates(
         name=friendly_name.encode('utf-8'),
         key=key,
@@ -523,15 +579,20 @@ def build_pkcs12(cert_pem: str, key_pem: str, ca_cert_pem: str, friendly_name: s
 
 
 def _next_crl_number() -> int:
+    disk_next = 1
     p = crl_path()
     if p.exists():
         try:
             prev = x509.load_pem_x509_crl(p.read_bytes())
             ext = prev.extensions.get_extension_for_class(x509.CRLNumber)
-            return int(ext.value.crl_number) + 1
+            disk_next = int(ext.value.crl_number) + 1
         except Exception:
             pass
-    return 1
+    try:
+        from store import next_crl_number_db
+        return next_crl_number_db(min_next=disk_next)
+    except Exception:
+        return disk_next
 
 
 def rebuild_crl(revoked_rows: list, reload: bool = True, ca=None) -> bytes:
@@ -579,13 +640,14 @@ def ensure_fresh_crl(revoked_rows: list, renew_before_days: int = 7) -> bool:
     """Ensure CRL exists and refresh it automatically before nextUpdate approaches."""
     if not ca_key_path().exists() or not ca_cert_path().exists():
         return False
+    eff_renew_days = min(renew_before_days, max(1, _crl_validity_days() - 1))
     p = crl_path()
     needs = not p.exists()
     if not needs:
         try:
             crl = x509.load_pem_x509_crl(p.read_bytes())
             nxt = crl.next_update_utc
-            if nxt is None or (nxt - _now_utc()) < datetime.timedelta(days=renew_before_days):
+            if nxt is None or (nxt - _now_utc()) < datetime.timedelta(days=eff_renew_days):
                 needs = True
         except Exception:
             needs = True

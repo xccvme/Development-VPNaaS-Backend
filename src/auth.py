@@ -25,6 +25,8 @@ _TOKEN_NAME = re.compile(r'[A-Za-z0-9 _.@:-]{1,64}')
 _CURRENT_ACTOR: contextvars.ContextVar = contextvars.ContextVar('vpnaas_actor', default=None)
 _RL_LOCK = threading.Lock()
 _AUTH_FAILS: dict = {}
+_RL_AUDITED: dict = {}
+_MAX_RL_IPS = 4096
 
 
 def current_actor() -> dict:
@@ -38,10 +40,16 @@ def set_actor(actor: dict):
     return _CURRENT_ACTOR.set(dict(actor) if actor else None)
 
 
+def clear_actor():
+    """Reset actor context after a request completes."""
+    _CURRENT_ACTOR.set(None)
+
+
 def reset_rate_limit():
     """Clear in-memory failed authentication buckets (primarily for test isolation)."""
     with _RL_LOCK:
         _AUTH_FAILS.clear()
+        _RL_AUDITED.clear()
 
 
 def _rate_limit_cfg() -> tuple:
@@ -83,55 +91,70 @@ def _audit_auth_event(action: str, ident=None, *, actor: str = '', role: str = '
         pass
 
 
-def _check_rate_limit(source_ip: str):
+def _evict_rl_locked(cutoff: float):
+    """Prune expired rate-limit buckets and bound memory to _MAX_RL_IPS distinct IPs."""
+    if len(_AUTH_FAILS) > _MAX_RL_IPS:
+        for ip in [k for k, v in _AUTH_FAILS.items() if not any(ts > cutoff for ts in v)]:
+            _AUTH_FAILS.pop(ip, None)
+            _RL_AUDITED.pop(ip, None)
+        while len(_AUTH_FAILS) > _MAX_RL_IPS:
+            oldest_ip = min(_AUTH_FAILS.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
+            _AUTH_FAILS.pop(oldest_ip, None)
+            _RL_AUDITED.pop(oldest_ip, None)
+    if len(_RL_AUDITED) > _MAX_RL_IPS:
+        for ip in [k for k, ts in _RL_AUDITED.items() if ts <= cutoff]:
+            _RL_AUDITED.pop(ip, None)
+        while len(_RL_AUDITED) > _MAX_RL_IPS:
+            oldest_ip = min(_RL_AUDITED.items(), key=lambda kv: kv[1])[0]
+            _RL_AUDITED.pop(oldest_ip, None)
+
+
+def _handle_auth_failure(source_ip: str, reason: str, path: str = ''):
+    """Enforce per-IP rate limiting on invalid credentials without locking out valid admins.
+
+    Audits `auth_rate_limited` at most once per window per IP to prevent SQLite audit flooding.
+    """
     limit, window = _rate_limit_cfg()
-    if limit <= 0 or not source_ip:
-        return
-    now = time.monotonic()
-    cutoff = now - window
-    with _RL_LOCK:
-        stamps = [ts for ts in _AUTH_FAILS.get(source_ip, []) if ts > cutoff]
-        if stamps:
-            _AUTH_FAILS[source_ip] = stamps
-        else:
-            _AUTH_FAILS.pop(source_ip, None)
-        if len(stamps) >= limit:
-            retry_after = max(1, int(window - (now - stamps[0])) + 1)
-            _audit_auth_event(
-                'auth_rate_limited',
-                source_ip=source_ip,
-                outcome='blocked',
-                detail={'attempts': len(stamps), 'window_sec': window},
-            )
+    if limit > 0 and source_ip:
+        now = time.monotonic()
+        cutoff = now - window
+        should_audit_rl = False
+        retry_after = None
+        attempts = 0
+        with _RL_LOCK:
+            stamps = [ts for ts in _AUTH_FAILS.get(source_ip, []) if ts > cutoff]
+            if len(stamps) >= limit:
+                _AUTH_FAILS[source_ip] = stamps
+                retry_after = max(1, int(window - (now - stamps[0])) + 1)
+                attempts = len(stamps)
+                last_audited = _RL_AUDITED.get(source_ip, 0.0)
+                if now - last_audited >= window:
+                    _RL_AUDITED[source_ip] = now
+                    should_audit_rl = True
+                _evict_rl_locked(cutoff)
+            else:
+                stamps.append(now)
+                _AUTH_FAILS[source_ip] = stamps
+                _evict_rl_locked(cutoff)
+        if retry_after is not None:
+            if should_audit_rl:
+                _audit_auth_event(
+                    'auth_rate_limited',
+                    source_ip=source_ip,
+                    outcome='blocked',
+                    detail={'attempts': attempts, 'window_sec': window},
+                )
             raise HTTPException(
                 429,
                 'Too many failed authentication attempts; retry later',
                 headers={'Retry-After': str(retry_after)},
             )
-
-
-def _record_auth_fail(source_ip: str, reason: str, path: str = ''):
-    limit, window = _rate_limit_cfg()
-    if limit > 0 and source_ip:
-        now = time.monotonic()
-        cutoff = now - window
-        with _RL_LOCK:
-            stamps = [ts for ts in _AUTH_FAILS.get(source_ip, []) if ts > cutoff]
-            stamps.append(now)
-            _AUTH_FAILS[source_ip] = stamps
     _audit_auth_event(
         'auth_fail',
         source_ip=source_ip,
         outcome='failure',
         detail={'reason': reason, 'path': path},
     )
-
-
-def _clear_auth_fails(source_ip: str):
-    if not source_ip:
-        return
-    with _RL_LOCK:
-        _AUTH_FAILS.pop(source_ip, None)
 
 
 def init_tokens_table(conn):
@@ -210,20 +233,20 @@ def authenticate(token: str):
 def require_role(min_role: str):
     min_rank = _ROLE_RANK[min_role]
 
-    def _dep(
+    # Async dependency runs on the event-loop coroutine context so `_CURRENT_ACTOR.set(...)`
+    # propagates cleanly into FastAPI sync endpoints dispatched via run_in_threadpool.
+    async def _dep(
         request: Request,
         x_api_key: str = Header(default=''),
         authorization: str = Header(default=''),
     ):
         source_ip = _client_ip(request)
         path = request.url.path if request is not None else ''
-        _check_rate_limit(source_ip)
         try:
             principal = authenticate(_extract_token(x_api_key, authorization))
         except HTTPException as exc:
-            _record_auth_fail(source_ip, str(exc.detail), path=path)
+            _handle_auth_failure(source_ip, str(exc.detail), path=path)
             raise
-        _clear_auth_fails(source_ip)
         actor_ctx = {
             'actor': principal['name'],
             'role': principal['role'],

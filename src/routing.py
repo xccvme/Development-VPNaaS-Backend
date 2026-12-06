@@ -73,6 +73,38 @@ def restore_owned_routes(previous_items: list):
             subprocess.run(del_args, check=False, capture_output=True, text=True, timeout=8)
 
 
+def routes_need_apply(routes: list) -> bool:
+    """Return True only when desired proto-188 routes differ from current kernel routes."""
+    if os.environ.get('VPNAAS_DRY_RUN') == '1':
+        return False
+    desired = {}
+    for r in routes:
+        if not r.get('enabled', True):
+            continue
+        if not r.get('gateway') and not r.get('interface'):
+            continue
+        desired[(_route_key(r['destination_cidr']), int(r.get('metric', 100)))] = (
+            r.get('gateway') or None,
+            r.get('interface') or None,
+        )
+    existing = {}
+    for item in _kernel_owned_routes():
+        if item.get('dst') and item['dst'] != 'default':
+            existing[(_route_key(item['dst']), int(item.get('metric', 0)))] = (
+                item.get('gateway') or None,
+                item.get('dev') or None,
+            )
+    if set(desired) != set(existing):
+        return True
+    for key, (want_gw, want_dev) in desired.items():
+        cur_gw, cur_dev = existing[key]
+        if want_gw and cur_gw != want_gw:
+            return True
+        if want_dev and cur_dev != want_dev:
+            return True
+    return False
+
+
 def apply_routes(routes: list):
     """Idempotently reconcile enabled VPNaaS static routes into Linux table main, rolling back on partial failure."""
     if os.environ.get('VPNAAS_DRY_RUN') == '1':

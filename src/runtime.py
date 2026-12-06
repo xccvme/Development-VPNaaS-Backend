@@ -98,6 +98,9 @@ def _user_matches_sa(user, sa, certs_by_id=None):
             san = (certs_by_id[user['cert_id']].get('san') or '').casefold()
             if san and id_cf == san:
                 return True
+        # Cert-pinned users (eap-tls / pubkey) own their unique `user-<id>` conn exclusively.
+        if user.get('auth_method') in ('pubkey', 'eap-tls') and sa.get('name') == 'user-' + str(user['id']):
+            return True
         return False
     # Mutual certificate / pubkey auth: match exact conn name `user-<id>`
     return sa.get('name') == 'user-' + str(user['id'])
