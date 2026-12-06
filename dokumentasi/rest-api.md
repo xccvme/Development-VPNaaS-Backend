@@ -8,7 +8,7 @@ Panduan di bawah merinci operasi inti serta konvensi payload untuk integrasi API
 
 `install.sh` memasang aplikasi dan venv di `/opt/vpnaas/backend`, DB di `/var/lib/vpnaas/data.sqlite3`, konfigurasi di `/etc/vpnaas/backend.env`, serta API key root-only mode `0600` di `/etc/vpnaas/api.key`. Installer mengaktifkan service saat boot dan menunggu HTTP health berhasil. Tidak perlu menjalankan Uvicorn manual.
 
-Unit `vpnaas-api.service` berjalan sebagai root karena mengendalikan IPsec/nftables. Wrapper `run` membaca API key; `EnvironmentFile` memuat konfigurasi gateway. `ExecStartPre` menerapkan konfigurasi VPN sebelum Uvicorn mendengarkan alamat `VPNAAS_API_BIND` (default `0.0.0.0:8000` untuk integrasi Customer Portal / Dev UI di balik Cloud Security Group; set `VPNAAS_API_BIND=127.0.0.1` bila hanya ingin bind lokal), dengan access log dimatikan. `Restart=always`, jeda restart 3 detik, dan stdout/stderr ke journald.
+Unit `vpnaas-api.service` berjalan sebagai root karena mengendalikan IPsec/nftables. Wrapper `run` membaca API key; `EnvironmentFile` memuat konfigurasi gateway. `ExecStartPre` menerapkan konfigurasi VPN sebelum Uvicorn mendengarkan alamat `VPNAAS_API_HOST` (default `0.0.0.0:8000` untuk integrasi Customer Portal / Dev UI di balik Cloud Security Group; set `VPNAAS_API_HOST=127.0.0.1` bila hanya ingin bind lokal), dengan access log dimatikan. `Restart=always`, jeda restart 3 detik, dan stdout/stderr ke journald.
 
 ```bash
 sudo systemctl start vpnaas-api.service
@@ -48,7 +48,7 @@ Health hanya membuktikan proses HTTP dan autentikasi bekerja, **bukan** kesiapan
 
 ### Mengakses dari komputer lain
 
-Jangan membuka port 8000 secara bebas ke publik (`0.0.0.0/0`). Bila Customer Portal atau workstation manajemen mengakses langsung melalui jaringan internal/VPC, batasi akses port `8000` secara ketat pada Cloud Security Group khusus IP yang diizinkan (dan gunakan reverse proxy TLS/mTLS untuk produksi). Untuk lingkungan paling ketat, set `VPNAAS_API_BIND=127.0.0.1` di `/etc/vpnaas/backend.env` dan akses lewat SSH tunnel:
+Jangan membuka port 8000 secara bebas ke publik (`0.0.0.0/0`). Bila Customer Portal atau workstation manajemen mengakses langsung melalui jaringan internal/VPC, batasi akses port `8000` secara ketat pada Cloud Security Group khusus IP yang diizinkan (dan gunakan reverse proxy TLS/mTLS untuk produksi). Untuk lingkungan paling ketat, set `VPNAAS_API_HOST=127.0.0.1` di `/etc/vpnaas/backend.env` dan akses lewat SSH tunnel:
 
 ```bash
 GATEWAY_SSH=vpnaas-gateway
@@ -344,7 +344,7 @@ See [routing, Configure and NAT caveats](site-to-site.md). No API ports/proposal
 | `protocol` | string `all`, `tcp`, `udp`, atau `icmp` | `all` |
 | `enabled` | boolean | `true` |
 
-Policy adalah rule **accept** forwarding global, bukan konfigurasi tunnel, bukan deny rule, dan tidak mempunyai port, priority, action, user_id, atau connection_id. `/0` diterima di CIDR policy, tetapi izin luas berisiko. Mandatory ACL sumber pool C2S diproses lebih dahulu, sehingga policy global tidak membypass `allowed_cidrs` akun. Menghapus policy tidak menjamin memutus semua flow established; ini bukan endpoint revocation SA.
+Policy v2.0 mendukung granular ACL (`action`: `allow` / `deny`, `priority`: `1..10000`, `ports` untuk `tcp`/`udp`, serta `source_type`: `cidr`/`site`/`user`/`group` dan `destination_type`: `cidr`/`site`/`vpc`). CIDR `/0` dan overlap dengan pool VIP C2S ditolak (`422`), dan rule `allow` tidak pernah membuka akses ke control plane gateway (`chain input` selalu default-deny untuk trafik IPsec). Mutasi policy `user`/`group` yang mengubah `effective_user_cidrs` akan memutus sesi C2S terkait agar klien melakukan reconnect dengan Traffic Selector terbaru.
 
 ```bash
 curl --fail --silent --show-error -X GET \

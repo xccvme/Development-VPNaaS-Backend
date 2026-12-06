@@ -75,7 +75,7 @@ def test_pki_lifecycle_certs_pkcs12_crl_and_pubkey_render(tmp_path, monkeypatch)
         assert f"certs = peer-{ucert['id']}.pem" in pub_block
         tls_block = rendered.split(f"user-{u_tls['id']} {{", 1)[1].split('\n}', 1)[0]
         assert 'auth = eap-tls' in tls_block and 'eap_id = alice-tls@dcloud.id' in tls_block and 'revocation = strict' in tls_block
-        assert f"certs = peer-{ucert_tls['id']}.pem" in tls_block
+        assert f"certs = peer-{ucert_tls['id']}.pem" not in tls_block  # R9-01: certs= only valid for IKE pubkey auth
         site_block = rendered.split(f"site-n-{s_pub['id']} {{", 1)[1].split('\n}', 1)[0]
         assert 'auth = pubkey' in site_block and 'id = hq@dcloud.id' in site_block and 'revocation = strict' in site_block
         assert f"certs = peer-{scert['id']}.pem" in site_block

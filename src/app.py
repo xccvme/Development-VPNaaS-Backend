@@ -90,17 +90,63 @@ _MAX_BODY_BYTES = 2 * 1024 * 1024
 _MAX_BACKUP_BODY_BYTES = 16 * 1024 * 1024
 
 
-@app.middleware('http')
-async def clear_actor_middleware(request: Request, call_next):
-    clear_actor()
-    try:
-        max_len = _MAX_BACKUP_BODY_BYTES if request.url.path == '/api/backup/import' else _MAX_BODY_BYTES
-        cl = request.headers.get('content-length')
-        if cl and cl.isdigit() and int(cl) > max_len:
-            return JSONResponse({'detail': 'Request body too large'}, status_code=413)
-        return await call_next(request)
-    finally:
+class _BodySizeLimitMiddleware:
+    """Enforce max request body size on BOTH Content-Length AND chunked/streaming transfers (API-03 / NEW9-R-04)."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http':
+            return await self.asgi_app(scope, receive, send)
         clear_actor()
+        path = scope.get('path') or ''
+        max_len = _MAX_BACKUP_BODY_BYTES if path == '/api/backup/import' else _MAX_BODY_BYTES
+        has_cl = False
+        for k, v in scope.get('headers') or ():
+            if k.lower() == b'content-length':
+                has_cl = True
+                try:
+                    if int(v.decode('ascii').strip()) > max_len:
+                        resp = JSONResponse({'detail': 'Request body too large'}, status_code=413)
+                        return await resp(scope, receive, send)
+                except ValueError:
+                    pass
+        try:
+            # For chunked / streaming mutations without Content-Length, enforce cap upfront before FastAPI reads JSON.
+            if not has_cl and (scope.get('method') or '').upper() in ('POST', 'PUT', 'PATCH'):
+                chunks = []
+                total = 0
+                while True:
+                    msg = await receive()
+                    if msg.get('type') == 'http.disconnect':
+                        break
+                    chunk = msg.get('body') or b''
+                    total += len(chunk)
+                    if total > max_len:
+                        resp = JSONResponse({'detail': 'Request body too large'}, status_code=413)
+                        return await resp(scope, receive, send)
+                    if chunk:
+                        chunks.append(chunk)
+                    if not msg.get('more_body', False):
+                        break
+                buffered = b''.join(chunks)
+                sent_body = False
+
+                async def replay_receive():
+                    nonlocal sent_body
+                    if not sent_body:
+                        sent_body = True
+                        return {'type': 'http.request', 'body': buffered, 'more_body': False}
+                    return await receive()
+
+                return await self.asgi_app(scope, replay_receive, send)
+            return await self.asgi_app(scope, receive, send)
+        finally:
+            clear_actor()
+
+
+app.add_middleware(_BodySizeLimitMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -192,6 +238,27 @@ def with_site_runtime(result):
                 'last_connected_at': prt.get('last_connected_at'),
             })
         st = rt_all.get(s['id']) or site_runtime([s])[s['id']]
+        hub_lts_list = ts_split(lts)
+        live_lts = st.get('live_local_ts') or []
+        if st.get('online') is True:
+            live_nets = []
+            for c in live_lts:
+                try:
+                    live_nets.append(ipaddress.IPv4Network(c, strict=False))
+                except ValueError:
+                    pass
+            pending_lts = []
+            for c in hub_lts_list:
+                try:
+                    cn = ipaddress.IPv4Network(c, strict=False)
+                    if not any(cn.subnet_of(ln) for ln in live_nets):
+                        pending_lts.append(c)
+                except ValueError:
+                    pass
+            ts_in_sync = len(pending_lts) == 0
+        else:
+            pending_lts = []
+            ts_in_sync = True
         out.append(dict(
             s,
             local_ts=s.get('local_ts', ''),
@@ -201,7 +268,9 @@ def with_site_runtime(result):
             subnets_list=ts_split(s.get('subnets', '')),
             effective_subnets=eff_subs,
             hub_local_ts=lts,
-            hub_local_ts_list=ts_split(lts),
+            hub_local_ts_list=hub_lts_list,
+            ts_in_sync=ts_in_sync,
+            pending_local_ts=pending_lts,
             peer_site_details=peer_details,
             **st,
         ))
@@ -351,28 +420,37 @@ def _revoke_changed_sites(before_ts, after_ts, already_revoked=None):
             revoked.add(sid)
 
 
-def _rekey_changed_sites(before_ts, after_ts):
-    """Non-disruptively rekey CHILD_SA on sites whose Hub local_ts changed (preserves active IKE SA)."""
+def _rekey_changed_sites(before_ts, after_ts, skip_sites=None):
+    """Non-disruptively propagate updated Hub local_ts via Make-Before-Break CHILD_SA (preserves active IKE SA)."""
+    import inspect
     from vpn import rekey_site_child
+    skip = set(skip_sites or ())
+    accepts_desired = 'desired_local_ts' in inspect.signature(rekey_site_child).parameters
     for sid, (after_lts, after_rts) in after_ts.items():
-        if sid not in before_ts:
+        if sid in skip or sid not in before_ts:
             continue
         before_lts, before_rts = before_ts[sid]
         if before_lts != after_lts or before_rts != after_rts:
-            rekey_site_child(sid)
+            if accepts_desired:
+                rekey_site_child(sid, desired_local_ts=sorted(after_lts))
+            else:
+                rekey_site_child(sid)
 
 
-def _auto_revoke_bound_cert(previous: dict, owner_kind: str, owner_id: int):
-    """Auto-revoke and update CRL for a leaf cert bound to a deleted user or site (prevents orphaned active certs)."""
+def _auto_revoke_bound_cert(previous: dict, owner_kind: str, owner_id: int) -> bool:
+    """Mark a leaf cert bound to a deleted user or site as revoked inside the active DB transaction.
+
+    Caller rebuilds CRL ONLY after `db.commit()` succeeds so a rollback never leaves a phantom CRL entry (NEW9-S-05).
+    """
     cid = previous.get('cert_id')
     if not cid:
-        return
+        return False
     try:
         cert = get('certs', int(cid))
     except HTTPException:
-        return
+        return False
     if cert.get('revoked'):
-        return
+        return False
     cert['revoked'] = True
     cert['revoked_at'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     body = {k: v for k, v in cert.items() if k != 'id'}
@@ -383,10 +461,19 @@ def _auto_revoke_bound_cert(previous: dict, owner_kind: str, owner_id: int):
         int(cid),
         detail={'name': cert.get('name'), 'serial': cert.get('serial'), 'reason': f'{owner_kind}_deleted', 'owner_id': owner_id},
     )
+    return True
+
+
+def _rebuild_crl_post_commit():
+    """Rebuild and reload CRL after DB commit succeeds (best-effort; never corrupts committed DB state)."""
     import pki
-    if pki.ca_key_path().exists() and pki.ca_cert_path().exists():
-        revoked_rows = [c for c in rows('certs') if c.get('revoked')]
-        pki.rebuild_crl(revoked_rows, reload=(os.environ.get('VPNAAS_DRY_RUN') != '1'))
+    try:
+        if pki.ca_key_path().exists() and pki.ca_cert_path().exists():
+            revoked_rows = [c for c in rows('certs') if c.get('revoked')]
+            pki.rebuild_crl(revoked_rows, reload=(os.environ.get('VPNAAS_DRY_RUN') != '1'))
+    except Exception as exc:
+        import sys
+        print(f'[vpnaas-crl] post-commit CRL rebuild failed: {exc}', file=sys.stderr, flush=True)
 
 
 def _prepare_inline_cert(kind: str, body: dict, previous: dict = None):
@@ -729,6 +816,8 @@ def register(kind):
                     _revoke_changed_users(before_users, _snapshot_user_cidrs())
                 elif kind == 'routes':
                     affected_sites = {s for s in (previous.get('site_id'), data.get('site_id')) if s is not None}
+                    was_local = previous.get('site_id') is None
+                    is_local = data.get('site_id') is None
                     for sid in affected_sites:
                         if previous.get('destination_cidr') != data.get('destination_cidr') or previous.get('site_id') != data.get('site_id') or not data.get('enabled', True):
                             _call_revoke('sites', sid)
@@ -739,9 +828,14 @@ def register(kind):
                         for u in rows('users'):
                             if u.get('allow_all_sites') or (affected_sites & effective_user_site_ids(u, g_rows, s_rows)):
                                 _call_revoke('users', u['id'], row=u)
-                        _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
+                        if was_local != is_local:
+                            # Local <-> site_id transition: only terminate the specifically affected site(s);
+                            # preserve all other allow_vpc S2S tunnels via non-disruptive Make-Before-Break (NEW9-S-02).
+                            _rekey_changed_sites(before_ts, after_ts, skip_sites=revoked_sites)
+                        else:
+                            _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                     else:
-                        # Pure local static route update: preserve active S2S IKE SAs via non-disruptive CHILD_SA rekey.
+                        # Pure local static route update: preserve active S2S IKE SAs via non-disruptive CHILD_SA MBB.
                         _rekey_changed_sites(before_ts, after_ts)
                 if kind != 'routes':
                     _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
@@ -759,11 +853,12 @@ def register(kind):
             before_users = _snapshot_user_cidrs() if kind == 'policies' else None
             previous = get(kind, ident)
             _check_delete_references(kind, ident)
+            needs_crl_rebuild = False
             try:
                 db.execute('DELETE FROM objects WHERE id=?', (ident,))
                 if kind in ('sites', 'users'):
                     delete_telemetry(kind, ident)
-                    _auto_revoke_bound_cert(previous, kind, ident)
+                    needs_crl_rebuild = _auto_revoke_bound_cert(previous, kind, ident)
                 changed_peers = []
                 if kind == 'sites':
                     changed_peers = detach_site_peers(ident)
@@ -796,12 +891,14 @@ def register(kind):
                                 _call_revoke('users', u['id'], row=u)
                         _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                     else:
-                        # Local static route deletion: non-disruptive CHILD_SA rekey only; never drop active S2S IKE SAs!
+                        # Local static route deletion: non-disruptive CHILD_SA MBB only; never drop active S2S IKE SAs!
                         _rekey_changed_sites(before_ts, after_ts)
                 else:
                     _revoke_changed_sites(before_ts, after_ts, already_revoked=revoked_sites)
                 audit('delete', kind, ident, detail={'name': previous.get('username') or previous.get('name')})
                 db.commit()
+                if needs_crl_rebuild:
+                    _rebuild_crl_post_commit()
                 return {'deleted': True}
             except Exception:
                 db.rollback()
@@ -841,10 +938,11 @@ def authenticated_openapi():
     return JSONResponse(app.openapi())
 
 
-@app.get('/api/fips-status', dependencies=[Depends(require_readonly)])
-def fips_status(refresh: bool = Query(default=False)):
+@app.get('/api/fips-status')
+def fips_status(refresh: bool = Query(default=False), principal: dict = Depends(require_readonly)):
     """Honest runtime inspection of OS kernel, OpenSSL, strongSwan, Python cryptography, and app FIPS readiness."""
-    return _compute_fips_status(refresh=refresh)
+    allow_refresh = bool(refresh) and principal.get('role') in ('operator', 'admin')
+    return _compute_fips_status(refresh=allow_refresh)
 
 
 @app.get('/api/ready', dependencies=[Depends(require_readonly)])
@@ -1543,9 +1641,24 @@ def pki_certs_sign_csr(body: dict):
     return public(dict(record, id=ident))
 
 
-def _render_cert_bundle(ident: int, fmt: str, passphrase: str):
+def _render_cert_bundle(ident: int, fmt: str, passphrase: str, principal: dict = None):
     import pki
     import profiles
+
+    if fmt in ('key', 'pem') and principal is not None and principal.get('role') != 'admin':
+        with lock:
+            audit(
+                'download_cert',
+                'certs',
+                ident,
+                outcome='denied',
+                detail={'format': fmt, 'reason': 'admin_required_for_plaintext_key'},
+            )
+            db.commit()
+        raise HTTPException(
+            403,
+            'Hanya role admin yang dapat mengunduh private key plaintext (format=key/pem); gunakan format=p12 ber-passphrase atau format=crt',
+        )
 
     with lock:
         cert = get('certs', ident)
@@ -1608,27 +1721,29 @@ def _render_cert_bundle(ident: int, fmt: str, passphrase: str):
     )
 
 
-@app.get('/api/pki/certs/{ident}/bundle', dependencies=[Depends(require_operator)])
+@app.get('/api/pki/certs/{ident}/bundle')
 def pki_certs_bundle(
     ident: int,
     format: Literal['pem', 'p12', 'crt', 'key'] = 'pem',
     passphrase: str = Query(default=''),
     p12_passphrase: str = Query(default=''),
     x_p12_passphrase: str = Header(default=''),
+    principal: dict = Depends(require_operator),
 ):
     if passphrase or p12_passphrase:
         raise HTTPException(
             422,
             'Passphrase PKCS#12 tidak boleh dikirim lewat query string URL; gunakan header X-P12-Passphrase atau POST /api/pki/certs/{id}/bundle',
         )
-    return _render_cert_bundle(ident, format, x_p12_passphrase)
+    return _render_cert_bundle(ident, format, x_p12_passphrase, principal=principal)
 
 
-@app.post('/api/pki/certs/{ident}/bundle', dependencies=[Depends(require_operator)])
+@app.post('/api/pki/certs/{ident}/bundle')
 def pki_certs_bundle_post(
     ident: int,
     body: Optional[dict] = Body(default=None),
     x_p12_passphrase: str = Header(default=''),
+    principal: dict = Depends(require_operator),
 ):
     body = body or {}
     if not isinstance(body, dict) or set(body) - {'format', 'passphrase'}:
@@ -1636,7 +1751,7 @@ def pki_certs_bundle_post(
     fmt = body.get('format', 'p12')
     if fmt not in ('pem', 'p12', 'crt', 'key'):
         raise HTTPException(422, 'format harus pem, p12, crt, atau key')
-    return _render_cert_bundle(ident, fmt, str(body.get('passphrase') or x_p12_passphrase or ''))
+    return _render_cert_bundle(ident, fmt, str(body.get('passphrase') or x_p12_passphrase or ''), principal=principal)
 
 
 @app.post('/api/pki/certs/{ident}/revoke', dependencies=[Depends(require_operator)])
@@ -1648,6 +1763,8 @@ def pki_certs_revoke(ident: int):
 
     with configuration_lock(), lock:
         cert = get('certs', ident)
+        crl_p = pki.crl_path()
+        old_crl_bytes = crl_p.read_bytes() if crl_p.exists() else None
         try:
             if not cert.get('revoked'):
                 cert['revoked'] = True
@@ -1657,8 +1774,8 @@ def pki_certs_revoke(ident: int):
             revoked_rows = [c for c in rows('certs') if c.get('revoked')]
             affected_users = [u for u in rows('users') if u.get('cert_id') == ident]
             affected_sites = [s for s in rows('sites') if s.get('cert_id') == ident]
-            pki.rebuild_crl(revoked_rows)
             apply_configuration()
+            pki.rebuild_crl(revoked_rows)
             for u in affected_users:
                 revoke_sa('users', u['id'], row=u)
             for s in affected_sites:
@@ -1667,6 +1784,12 @@ def pki_certs_revoke(ident: int):
             db.commit()
         except Exception:
             db.rollback()
+            if old_crl_bytes is not None:
+                try:
+                    pki._atomic_bytes(crl_p, old_crl_bytes, mode=0o644)
+                    pki.reload_creds()
+                except Exception:
+                    pass
             raise
     return {'revoked': True, 'id': ident, 'serial': cert.get('serial'), 'crl_entries': len(revoked_rows)}
 
@@ -1986,6 +2109,9 @@ def diagnostics_check(body: dict):
             else:
                 policy_allowed = False
                 policy_reason = 'Denied by default-deny policy'
+
+    if policy_allowed is True and not targets_gateway_host and any(gn.subnet_of(target_net) for gn in gw_nets) and proto != 'icmp':
+        policy_reason += ' (note: gateway host IP itself is protected by chain input default-deny)'
 
     ping_result = None
     if do_ping:

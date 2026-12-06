@@ -11,22 +11,27 @@ as SHA-256 hashes only; plaintext is returned once at creation.
 import contextvars
 import datetime
 import hashlib
+import ipaddress
 import os
 import re
 import secrets
 import threading
 import time
 from fastapi import Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 ROLES = ('readonly', 'operator', 'admin')
 _ROLE_RANK = {'readonly': 1, 'operator': 2, 'admin': 3}
 _TOKEN_NAME = re.compile(r'[A-Za-z0-9 _.@:-]{1,64}')
+_FORWARDED_ACTOR_RE = re.compile(r'^[A-Za-z0-9_.@:-]{1,64}$')
 
 _CURRENT_ACTOR: contextvars.ContextVar = contextvars.ContextVar('vpnaas_actor', default=None)
 _RL_LOCK = threading.Lock()
 _AUTH_FAILS: dict = {}
 _RL_AUDITED: dict = {}
+_LAST_USED_TS: dict = {}
 _MAX_RL_IPS = 4096
+_LAST_USED_INTERVAL_SEC = 60.0
 
 
 def current_actor() -> dict:
@@ -50,6 +55,7 @@ def reset_rate_limit():
     with _RL_LOCK:
         _AUTH_FAILS.clear()
         _RL_AUDITED.clear()
+        _LAST_USED_TS.clear()
 
 
 def _rate_limit_cfg() -> tuple:
@@ -190,6 +196,43 @@ def _extract_token(x_api_key: str, authorization: str) -> str:
     return ''
 
 
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    """True when the direct TCP peer is loopback (co-hosted UI console) or listed in VPNAAS_TRUSTED_PROXY_IPS."""
+    if not peer_ip:
+        return False
+    if peer_ip in ('127.0.0.1', '::1', 'localhost', 'testclient'):
+        return True
+    try:
+        if ipaddress.ip_address(peer_ip).is_loopback:
+            return True
+    except ValueError:
+        pass
+    extra = os.environ.get('VPNAAS_TRUSTED_PROXY_IPS', '')
+    if extra:
+        allowed = {x.strip() for x in extra.split(',') if x.strip()}
+        if peer_ip in allowed:
+            return True
+    return False
+
+
+def _resolve_forwarded_audit_ctx(request: Request, principal: dict, peer_ip: str) -> tuple:
+    """Resolve effective (actor, source_ip) honoring X-VPNaaS-Actor / X-VPNaaS-Client-IP ONLY from trusted admin proxies."""
+    actor = principal['name']
+    source_ip = peer_ip
+    if request is None or principal.get('role') != 'admin' or not _is_trusted_proxy_peer(peer_ip):
+        return actor, source_ip
+    raw_actor = (request.headers.get('x-vpnaas-actor') or '').strip()
+    if raw_actor and _FORWARDED_ACTOR_RE.fullmatch(raw_actor):
+        actor = raw_actor
+    raw_ip = (request.headers.get('x-vpnaas-client-ip') or '').strip()
+    if raw_ip:
+        try:
+            source_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            pass
+    return actor, source_ip
+
+
 def authenticate(token: str):
     if not token:
         raise HTTPException(401, 'Unauthorized')
@@ -199,6 +242,7 @@ def authenticate(token: str):
 
     from store import db, lock
     digest = _hash(token)
+    now_mono = time.monotonic()
     with lock:
         row = db.execute(
             'SELECT id, name, role, expires_at, revoked FROM tokens WHERE token_hash = ?',
@@ -222,11 +266,18 @@ def authenticate(token: str):
                 raise HTTPException(401, 'Unauthorized')
         if role not in _ROLE_RANK:
             raise HTTPException(401, 'Unauthorized')
-        db.execute(
-            'UPDATE tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?',
-            (token_id,),
-        )
-        db.commit()
+        should_touch = False
+        with _RL_LOCK:
+            last_t = _LAST_USED_TS.get(token_id, 0.0)
+            if (now_mono - last_t) >= _LAST_USED_INTERVAL_SEC:
+                _LAST_USED_TS[token_id] = now_mono
+                should_touch = True
+        if should_touch:
+            db.execute(
+                'UPDATE tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?',
+                (token_id,),
+            )
+            db.commit()
         return {'role': role, 'token_id': token_id, 'name': name}
 
 
@@ -234,33 +285,37 @@ def require_role(min_role: str):
     min_rank = _ROLE_RANK[min_role]
 
     # Async dependency runs on the event-loop coroutine context so `_CURRENT_ACTOR.set(...)`
-    # propagates cleanly into FastAPI sync endpoints dispatched via run_in_threadpool.
+    # propagates cleanly into FastAPI sync endpoints, while all blocking SQLite/lock work
+    # is offloaded via `run_in_threadpool` so the event loop never stalls (NEW9-R-02).
     async def _dep(
         request: Request,
         x_api_key: str = Header(default=''),
         authorization: str = Header(default=''),
     ):
-        source_ip = _client_ip(request)
+        peer_ip = _client_ip(request)
         path = request.url.path if request is not None else ''
+        raw_token = _extract_token(x_api_key, authorization)
         try:
-            principal = authenticate(_extract_token(x_api_key, authorization))
+            principal = await run_in_threadpool(authenticate, raw_token)
         except HTTPException as exc:
-            _handle_auth_failure(source_ip, str(exc.detail), path=path)
+            await run_in_threadpool(_handle_auth_failure, peer_ip, str(exc.detail), path)
             raise
+        eff_actor, eff_ip = _resolve_forwarded_audit_ctx(request, principal, peer_ip)
         actor_ctx = {
-            'actor': principal['name'],
+            'actor': eff_actor,
             'role': principal['role'],
             'token_id': principal['token_id'],
-            'source_ip': source_ip,
+            'source_ip': eff_ip,
         }
         _CURRENT_ACTOR.set(actor_ctx)
         if _ROLE_RANK[principal['role']] < min_rank:
-            _audit_auth_event(
+            await run_in_threadpool(
+                _audit_auth_event,
                 'auth_denied',
                 principal.get('token_id'),
-                actor=principal['name'],
+                actor=eff_actor,
                 role=principal['role'],
-                source_ip=source_ip,
+                source_ip=eff_ip,
                 outcome='denied',
                 detail={'required': min_role, 'path': path},
             )

@@ -204,7 +204,9 @@ def _sa_state_for_conn(sas, conn_name):
         'bytes_out': 0,
         'ike_sa_id': None,
         'established_sec': None,
+        'live_local_ts': [],
     }
+    live_lts = set()
     for sa in sas:
         if sa.get('name') != conn_name:
             continue
@@ -226,6 +228,12 @@ def _sa_state_for_conn(sas, conn_name):
             state['status'] = 'active'
             state['bytes_in'] += sum(int(ch.get('bytes-in', 0)) for ch in children)
             state['bytes_out'] += sum(int(ch.get('bytes-out', 0)) for ch in children)
+            for ch in children:
+                for ts in (ch.get('local-ts') or []):
+                    s = str(ts).strip()
+                    if '/' in s:
+                        live_lts.add(s)
+    state['live_local_ts'] = sorted(live_lts)
     return state
 
 
@@ -296,6 +304,7 @@ def site_runtime(sites, sas=None):
             'bytes_out': 0,
             'ike_sa_id': None,
             'established_sec': None,
+            'live_local_ts': [],
         }
 
     try:

@@ -134,6 +134,8 @@ def validate_san(value: str) -> str:
 
 def _validate_public_key_strength(pub_key, label: str = 'Public key'):
     if isinstance(pub_key, rsa.RSAPublicKey):
+        if pub_key.public_numbers().e < 65537:
+            raise HTTPException(422, f'{label} RSA public exponent harus >= 65537')
         if pub_key.key_size < 2048:
             raise HTTPException(422, f'{label} RSA minimal 2048 bit')
         if _is_fips_mode() and pub_key.key_size < 3072:
@@ -511,12 +513,12 @@ def sign_csr(
         except Exception:
             pass
     for existing in (existing_certs or []):
-        if existing.get('revoked') or not existing.get('cert_pem'):
+        if not existing.get('cert_pem'):
             continue
         try:
             ecert = x509.load_pem_x509_certificate(existing['cert_pem'].encode('utf-8'))
             if csr_spki == public_key_spki_der(ecert.public_key()):
-                raise HTTPException(409, 'Public key CSR sudah dipakai oleh sertifikat aktif lain; buat keypair baru')
+                raise HTTPException(409, 'Public key CSR sudah pernah dipakai sertifikat lain (aktif/revoked); buat keypair baru')
         except HTTPException:
             raise
         except Exception:
@@ -565,7 +567,9 @@ def build_pkcs12(cert_pem: str, key_pem: str, ca_cert_pem: str, friendly_name: s
                 .hmac_hash(hashes.SHA256())
                 .build(pw_bytes)
             )
-        except Exception:
+        except Exception as exc:
+            import sys
+            print(f'[vpnaas-pki] PKCS#12 explicit PBESv2 builder unavailable ({exc}); falling back to BestAvailableEncryption', file=sys.stderr, flush=True)
             enc = serialization.BestAvailableEncryption(pw_bytes)
     else:
         enc = serialization.NoEncryption()

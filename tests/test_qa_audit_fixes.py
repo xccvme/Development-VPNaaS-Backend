@@ -134,7 +134,7 @@ def test_paket_a_eap_coexistence_cert_pinning_and_csr(tmp_path, monkeypatch):
         assert rendered.index(f"user-{u_tls['id']} {{") < rendered.index('c2s-eap-discovery {')
         assert rendered.index('c2s-eap-discovery {') < rendered.index(f"user-{u_ms['id']} {{")
         assert 'id = csr-alice@vpnaas.local' in rendered.split(f"user-{u_tls['id']} {{", 1)[1].split('\n}', 1)[0]
-        assert f"certs = peer-{csr_cert['id']}.pem" in rendered
+        assert f"certs = peer-{csr_cert['id']}.pem" not in rendered  # R9-01: never emit certs= for eap-tls
         assert f"certs = peer-{pub_cert['id']}.pem" in rendered
 
         # When strongSwan DOES ship eap-dynamic, discovery uses eap-dynamic and places eap-tls after discovery
@@ -597,7 +597,7 @@ def test_rev91_remaining_audit_gaps(tmp_path, monkeypatch):
         }).json()
         created.append(('policies', p_cidr['id']))
         fw = vpn.firewall([], [], store.rows('policies'))
-        guard_line = 'iifname "ens3" meta ipsec missing drop'
+        guard_line = 'iifname "ens3" meta ipsec missing rt ipsec missing drop'
         pol_line = 'ip saddr 10.192.1.0/24 ip daddr 10.192.2.0/24 tcp dport 443 accept'
         assert guard_line in fw and pol_line in fw and fw.index(guard_line) < fw.index(pol_line)
 
@@ -650,6 +650,135 @@ def test_rev91_remaining_audit_gaps(tmp_path, monkeypatch):
         assert rev_tok_client.get('/api/sites').status_code == 401
         cert_after = c.get(f"/api/pki/certs/{r_csr1.json()['id']}").json()
         assert cert_after['revoked'] is True
+    finally:
+        for kind, ident in reversed(created):
+            try:
+                c.delete(f'/api/{kind}/{ident}')
+            except Exception:
+                pass
+
+
+def test_rev10_qa_v3_fixes(tmp_path, monkeypatch):
+    """Covers Rev10 fixes from QA v3: R9-01, R9-02, R9-03, R9-04/NEW9-S-02, NEW9-R-01 (1-NIC), NEW9-R-02, NEW9-R-04, NEW-R-10 (restore_pki=True), NEW9-P-03, NEW9-S-05."""
+    import app as app_mod
+    import pki
+    import store
+    import vpn
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    monkeypatch.setenv('VPNAAS_SWANCTL_DIR', str(tmp_path / 'sw10'))
+    monkeypatch.setenv('VPNAAS_CA_KEY', str(tmp_path / 'ca10.pem'))
+    monkeypatch.setenv('VPNAAS_LAN_CIDR', '172.16.50.0/24')
+    pki.ensure_ca()
+    pki.rotate_server_cert(public_ip='198.51.100.10')
+    c = _client()
+    created = []
+    try:
+        # 1. R9-02 / API-08: operator cannot download plaintext private key (format=key/pem -> 403), admin can; operator CAN download crt/p12
+        cert = c.post('/api/pki/certs', json={'name': 'r10-keychk', 'san': 'r10-keychk@vpnaas', 'target_type': 'user'}).json()
+        op_tok = c.post('/api/tokens', json={'name': 'r10-op', 'role': 'operator'}).json()['token']
+        op = TestClient(app_mod.app, headers={'Authorization': f'Bearer {op_tok}'})
+        assert op.get(f"/api/pki/certs/{cert['id']}/bundle?format=key").status_code == 403
+        assert op.get(f"/api/pki/certs/{cert['id']}/bundle?format=pem").status_code == 403
+        assert op.post(f"/api/pki/certs/{cert['id']}/bundle", json={'format': 'key'}).status_code == 403
+        assert op.get(f"/api/pki/certs/{cert['id']}/bundle?format=crt").status_code == 200
+        assert op.post(f"/api/pki/certs/{cert['id']}/bundle", json={'format': 'p12', 'passphrase': 'StrongP12Pass10!'}).status_code == 200
+        assert c.get(f"/api/pki/certs/{cert['id']}/bundle?format=key").status_code == 200
+
+        # 2. R9-03: Trusted admin proxy forwards X-VPNaaS-Actor & X-VPNaaS-Client-IP into audit; non-admin operator cannot spoof!
+        s1 = c.post(
+            '/api/sites',
+            json={'name': 'r10-s1', 'subnets': '10.210.1.0/24', 'allow_vpc': True},
+            headers={'X-API-Key': 'test-key', 'X-VPNaaS-Actor': 'ui:xccvme', 'X-VPNaaS-Client-IP': '203.0.113.77'},
+        ).json()
+        created.append(('sites', s1['id']))
+        auds = c.get('/api/audit?resource=sites&limit=5').json()
+        top_a = next(a for a in auds if a['resource_id'] == s1['id'])
+        assert top_a['actor'] == 'ui:xccvme' and top_a['source_ip'] == '203.0.113.77'
+
+        s2 = op.post(
+            '/api/sites',
+            json={'name': 'r10-s2', 'subnets': '10.210.2.0/24', 'allow_vpc': True},
+            headers={'Authorization': f'Bearer {op_tok}', 'X-VPNaaS-Actor': 'spoofed:admin', 'X-VPNaaS-Client-IP': '1.2.3.4'},
+        ).json()
+        created.append(('sites', s2['id']))
+        auds2 = c.get('/api/audit?resource=sites&limit=5').json()
+        top_b = next(a for a in auds2 if a['resource_id'] == s2['id'])
+        assert top_b['actor'] == 'r10-op' and top_b['source_ip'] != '1.2.3.4'
+
+        # 3. NEW9-S-02: Route update transitioning local <-> site_id revokes ONLY affected site, rekeys other allow_vpc sites!
+        rt = c.post('/api/routes', json={'name': 'r10-rt', 'destination_cidr': '10.210.9.0/24', 'gateway': '172.16.50.1'}).json()
+        created.append(('routes', rt['id']))
+        revoked_calls, rekey_calls = [], []
+        with monkeypatch.context() as mp:
+            mp.setattr(app_mod, '_call_revoke', lambda kind, ident, row=None: revoked_calls.append((kind, ident)))
+            mp.setattr(vpn, 'rekey_site_child', lambda sid, desired_local_ts=None: rekey_calls.append(sid))
+            upd = c.put(f"/api/routes/{rt['id']}", json={'site_id': s1['id'], 'gateway': None})
+            assert upd.status_code == 200, upd.text
+            assert ('sites', s1['id']) in revoked_calls
+            assert ('sites', s2['id']) not in revoked_calls
+            assert s2['id'] in rekey_calls
+
+        # 4. NEW9-R-01: On 1-NIC host (VPNAAS_LAN_IF == VPNAAS_PUBLIC_IF), guard uses `meta ipsec missing rt ipsec missing drop` so VPC->S2S (`rt ipsec exists`) is NOT dropped!
+        with monkeypatch.context() as mp:
+            mp.setenv('VPNAAS_PUBLIC_IF', 'ens3')
+            mp.setenv('VPNAAS_LAN_IF', 'ens3')
+            p = c.post('/api/policies', json={
+                'name': 'r10-1nic-pol', 'action': 'deny', 'priority': 50,
+                'source_type': 'cidr', 'source_cidr': '10.210.1.0/24',
+                'destination_type': 'cidr', 'destination_cidr': '172.16.50.0/24',
+                'protocol': 'tcp', 'ports': '22',
+            }).json()
+            created.append(('policies', p['id']))
+            fw1 = vpn.firewall([], [], store.rows('policies'), sites=store.rows('sites'))
+            assert 'iifname "ens3" meta ipsec missing rt ipsec missing drop' in fw1
+            assert 'iifname "ens3" meta ipsec missing drop\n' not in fw1
+
+        # 5. NEW9-R-04: Chunked request exceeding 2 MiB rejected with 413 even without Content-Length!
+        def _big_chunks():
+            chunk = b'a' * (512 * 1024)
+            for _ in range(5):
+                yield chunk
+        r_chunk = c.post('/api/sites', content=_big_chunks(), headers={'X-API-Key': 'test-key', 'Content-Type': 'application/json'})
+        assert r_chunk.status_code == 413
+
+        # 6. NEW9-P-03: CSR SPKI reuse rejected (409) EVEN AFTER the original cert is revoked!
+        k_csr = rsa.generate_private_key(65537, 2048)
+        csr_pem = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'r10-rev-csr')]))
+            .sign(k_csr, hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM)
+            .decode('utf-8')
+        )
+        c_first = c.post('/api/pki/certs/sign-csr', json={'name': 'r10-csr-a', 'san': 'r10-csr-a@vpnaas', 'target_type': 'user', 'csr_pem': csr_pem}).json()
+        assert c.post(f"/api/pki/certs/{c_first['id']}/revoke").status_code == 200
+        assert c.post('/api/pki/certs/sign-csr', json={'name': 'r10-csr-b', 'san': 'r10-csr-b@vpnaas', 'target_type': 'user', 'csr_pem': csr_pem}).status_code == 409
+
+        # 7. NEW-R-10: Backup import with restore_pki=True (same CA!) STILL preserves revoked certs & rebuilds CRL!
+        c_keep_rev = c.post('/api/pki/certs', json={'name': 'r10-norev', 'san': 'r10-norev@vpnaas', 'target_type': 'user'}).json()
+        snap = c.get('/api/backup/export').json()
+        assert c.post(f"/api/pki/certs/{c_keep_rev['id']}/revoke").status_code == 200
+        imp = c.post('/api/backup/import?restore_pki=true', json=snap)
+        assert imp.status_code == 200, imp.text
+        c_after = c.get(f"/api/pki/certs/{c_keep_rev['id']}").json()
+        assert c_after['revoked'] is True
+        crl_obj = x509.load_pem_x509_crl(c.get('/api/pki/crl').text.encode('utf-8'))
+        assert crl_obj.get_revoked_certificate_by_serial_number(int(c_keep_rev['serial'], 16)) is not None
+
+        # 8. NEW9-S-05: Failed delete rollback does NOT write revoked serial into ca.crl!
+        c_rb = c.post('/api/pki/certs', json={'name': 'r10-rb', 'san': 'r10-rb@vpnaas', 'target_type': 'user'}).json()
+        u_rb = c.post('/api/users', json={'username': 'r10-rb-u', 'auth_method': 'pubkey', 'cert_id': c_rb['id'], 'allowed_cidrs': ['172.16.50.0/24']}).json()
+        created.append(('users', u_rb['id']))
+        with monkeypatch.context() as mp:
+            mp.setattr(app_mod, 'apply_configuration', lambda: (_ for _ in ()).throw(app_mod.HTTPException(502, 'apply fail')))
+            assert c.delete(f"/api/users/{u_rb['id']}").status_code == 502
+        assert c.get(f"/api/pki/certs/{c_rb['id']}").json()['revoked'] is False
+        crl_after_rb = x509.load_pem_x509_crl(c.get('/api/pki/crl').text.encode('utf-8'))
+        assert crl_after_rb.get_revoked_certificate_by_serial_number(int(c_rb['serial'], 16)) is None
     finally:
         for kind, ident in reversed(created):
             try:

@@ -649,10 +649,21 @@ def import_bundle(
         prev_users = store.rows('users')
         prev_sites = store.rows('sites')
         prev_conns = store.rows('connections')
+        # Preserve revoked leaf certs whenever the same CA remains in effect (BOTH restore_pki=False
+        # AND restore_pki=True with the same CA key!) so restoring an older backup never resurrects
+        # a compromised/revoked certificate (NEW-R-10).
+        same_ca_after_import = not restore_pki or not parsed['pki_files'].get('ca_cert_pem')
+        if not same_ca_after_import and pki.ca_cert_path().exists():
+            try:
+                cur_ca = x509.load_pem_x509_certificate(pki.ca_cert_path().read_bytes())
+                imp_ca = x509.load_pem_x509_certificate(parsed['pki_files']['ca_cert_pem'].encode('utf-8'))
+                same_ca_after_import = (_public_key_bytes(cur_ca) == _public_key_bytes(imp_ca))
+            except Exception:
+                same_ca_after_import = False
         prev_revoked_serials = {
             c.get('serial') for c in store.rows('certs')
             if c.get('revoked') and c.get('serial')
-        } if not restore_pki else set()
+        } if same_ca_after_import else set()
         prev_revoked_token_hashes = {
             r[0] for r in store.db.execute('SELECT token_hash FROM tokens WHERE revoked = 1').fetchall()
         }
@@ -670,8 +681,16 @@ def import_bundle(
                     _update_env_key(env_file, 'VPNAAS_POOL_CIDR', parsed['pool_cidr'])
 
             # Re-validate every single object through store.validate() before touching disk/VPN!
-            _re_validate_objects_in_db(parsed, check_nft=False, prev_revoked_serials=prev_revoked_serials)
+            cleaned_objs = _re_validate_objects_in_db(parsed, check_nft=False, prev_revoked_serials=prev_revoked_serials)
             _sync_sqlite_sequence(store.db, 'objects')
+            bundle_revoked_serials = {
+                c.get('serial') for _, c in parsed['objects']['certs']
+                if c.get('revoked') and c.get('serial')
+            }
+            merged_new_revocations = any(
+                c.get('revoked') and c.get('serial') not in bundle_revoked_serials
+                for _, c in cleaned_objs['certs']
+            )
 
             if restore_pki and parsed['pki_files']:
                 for k, (target_path, mode) in pki_targets.items():
@@ -681,6 +700,11 @@ def import_bundle(
                         pki_restored.append(k)
                     elif k == 'crl_pem' and 'ca_cert_pem' in parsed['pki_files'] and target_path.exists():
                         target_path.unlink()
+            if merged_new_revocations and pki.ca_key_path().exists() and pki.ca_cert_path().exists():
+                revoked_rows = [c for c in store.rows('certs') if c.get('revoked')]
+                pki.rebuild_crl(revoked_rows, reload=False)
+                if 'crl_pem' not in pki_restored:
+                    pki_restored.append('crl_pem')
 
             if restore_api_key and parsed['api_key']:
                 key_val = parsed['api_key'].strip()

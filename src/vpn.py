@@ -331,10 +331,10 @@ def site_local_ts(site, sites=None, users=None, groups=None, policies=None, rout
 
 
 def active_cert_ids(users, sites):
-    """Set of certificate IDs bound to currently enabled pubkey/eap-tls users and pubkey sites."""
+    """Set of certificate IDs bound to currently enabled pubkey users and pubkey sites (peer-*.pem pinning)."""
     ids = set()
     for u in (users or []):
-        if u.get('enabled', True) and u.get('auth_method', 'eap-mschapv2') in ('pubkey', 'eap-tls') and u.get('cert_id'):
+        if u.get('enabled', True) and u.get('auth_method', 'eap-mschapv2') == 'pubkey' and u.get('cert_id'):
             ids.add(int(u['cert_id']))
     for s in (sites or []):
         if s.get('enabled', True) and s.get('auth_method', 'psk') == 'pubkey' and s.get('cert_id'):
@@ -416,12 +416,14 @@ def _render_user_block(u, bind, pub, groups, sites, routes, policies, certs_by_i
         if cert.get('revoked'):
             return None
         client_id = _s_token(cert.get('san') or u['username'], 'eap_id')
-        pin_line = f' certs = {pki.peer_cert_filename(cid)}\n' if (cid and cert.get('cert_pem')) else ''
         id_line = client_id if eap_tls_exact_id else '%any'
+        # Do NOT emit `certs = peer-*.pem` for eap-tls: strongSwan evaluates `certs =` against IKE pubkey auth
+        # (not inner EAP-TLS cert), causing "constraint check failed: peer not authenticated with peer cert".
+        # Identity isolation is enforced via globally unique SAN (`eap_id`) + `cacerts = ca.pem` + `revocation = strict`.
         remote_block = f''' remote {{ auth = eap-tls
  eap_id = {client_id}
  id = {id_line}
-{pin_line} cacerts = ca.pem
+ cacerts = ca.pem
  revocation = strict
  }}'''
     else:
@@ -871,9 +873,10 @@ def firewall(connections, users, policies, sites=None, groups=None, routes=None)
     ]
 
     # Explicit forward policies in strict unified (priority, id) order (first-match wins!).
-    # Guard against plaintext unencrypted ingress arriving from the public interface before evaluating CIDR allow policies.
+    # Guard against unencrypted plaintext transit entering the public interface (safe on BOTH 1-NIC/Floating-IP and 2-NIC hosts:
+    # VPC->S2S on 1-NIC has `rt ipsec exists`, S2S/C2S->VPC has `meta ipsec exists`, full-tunnel return matches `established` above).
     if forward_policy_rules:
-        lines.append(f'iifname "{pub_if}" meta ipsec missing drop')
+        lines.append(f'iifname "{pub_if}" meta ipsec missing rt ipsec missing drop')
     lines.extend(forward_policy_rules)
 
     for c in connections:
@@ -1155,14 +1158,93 @@ def revoke(kind, ident, row=None):
             raise HTTPException(502, 'Unable to revoke existing VPN session')
 
 
-def rekey_site_child(ident):
-    """Best-effort non-disruptive CHILD_SA rekey for a Multi-Site S2S tunnel (preserves IKE SA uniqueid)."""
+def rekey_site_child(ident, desired_local_ts=None):
+    """Non-disruptive Make-Before-Break CHILD_SA propagation for a Multi-Site S2S tunnel.
+
+    Preserves the active IKE_SA completely:
+    1. Only acts if `site-n-<ident>` currently has an ESTABLISHED IKE_SA.
+    2. Initiates a fresh CHILD_SA (`site-n-<ident>-net`) on the existing IKE_SA so newly added
+       local static routes are negotiated from the updated config without dropping the tunnel.
+    3. Retires ONLY superseded old CHILD_SAs (strictly covered by a newly installed CHILD_SA or
+       carrying a removed subnet), leaving multi-policy peers (e.g. MikroTik) 100% undisturbed.
+    4. Falls back cleanly to `--rekey --child` if initiation is rejected by the remote peer.
+    """
     if os.environ.get('VPNAAS_DRY_RUN') == '1':
-        return
+        return {'mode': 'dry-run', 'propagated': False}
+    conn_name = f'site-n-{ident}'
+    child_name = f'{conn_name}-net'
+    desired_set = {str(ipaddress.IPv4Network(c, strict=False)) for c in (desired_local_ts or []) if c}
+
+    def _active_children_for_site():
+        from vici_client import list_sas
+        out = {}
+        has_ike = False
+        for sa in list_sas():
+            if sa.get('name') != conn_name or sa.get('state') not in ('ESTABLISHED', 'REKEYING'):
+                continue
+            has_ike = True
+            for ch in (sa.get('child-sas') or {}).values():
+                if not isinstance(ch, dict) or ch.get('state') not in ('INSTALLED', 'REKEYING', 'UPDATING'):
+                    continue
+                cid = str(ch.get('uniqueid') or '')
+                if not cid:
+                    continue
+                lts = {str(ipaddress.IPv4Network(x, strict=False)) for x in (ch.get('local-ts') or []) if '/' in str(x)}
+                rts = {str(ipaddress.IPv4Network(x, strict=False)) for x in (ch.get('remote-ts') or []) if '/' in str(x)}
+                out[cid] = (lts, rts)
+        return has_ike, out
+
     try:
-        subprocess.run(['swanctl', '--rekey', '--child', f'site-n-{ident}-net'], capture_output=True, text=True, timeout=8)
-    except Exception:
-        pass
+        has_ike, before_children = _active_children_for_site()
+        if not has_ike:
+            return {'mode': 'idle', 'propagated': False}
+    except Exception as exc:
+        print(f'[vpnaas-mbb] list_sas failed for {conn_name}: {exc}', file=sys.stderr, flush=True)
+        before_children = {}
+
+    try:
+        init_res = subprocess.run(
+            ['swanctl', '--initiate', '--child', child_name, '--ike', conn_name, '--timeout', '8'],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+        if init_res.returncode == 0:
+            _, after_children = _active_children_for_site()
+            new_cids = [cid for cid in after_children if cid not in before_children]
+            if new_cids:
+                for old_cid, (old_lts, old_rts) in before_children.items():
+                    if old_cid not in after_children:
+                        continue
+                    superseded = any(
+                        old_lts <= after_children[ncid][0] and old_rts <= after_children[ncid][1]
+                        for ncid in new_cids
+                    )
+                    carries_removed = bool(desired_set) and bool(old_lts - desired_set)
+                    if superseded or carries_removed:
+                        subprocess.run(
+                            ['swanctl', '--terminate', '--child-id', old_cid, '--timeout', '5'],
+                            capture_output=True,
+                            text=True,
+                            timeout=8,
+                        )
+                return {'mode': 'make-before-break', 'propagated': True, 'new_children': new_cids}
+        else:
+            err_msg = (init_res.stderr or init_res.stdout or '').strip()[:240]
+            print(f'[vpnaas-mbb] initiate {child_name} returned rc={init_res.returncode}: {err_msg}', file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f'[vpnaas-mbb] initiate {child_name} error: {exc}', file=sys.stderr, flush=True)
+
+    # Best-effort fallback rekey (never drops IKE SA)
+    try:
+        rk = subprocess.run(['swanctl', '--rekey', '--child', child_name], capture_output=True, text=True, timeout=8)
+        if rk.returncode != 0:
+            err_msg = (rk.stderr or rk.stdout or '').strip()[:240]
+            print(f'[vpnaas-mbb] rekey {child_name} rc={rk.returncode}: {err_msg}', file=sys.stderr, flush=True)
+        return {'mode': 'rekey-fallback', 'propagated': False}
+    except Exception as exc:
+        print(f'[vpnaas-mbb] rekey {child_name} error: {exc}', file=sys.stderr, flush=True)
+        return {'mode': 'error', 'propagated': False}
 
 
 def disconnect_user(user, ike_id=None):
