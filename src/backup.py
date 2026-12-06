@@ -10,31 +10,41 @@ Covers 100% of backend state for clean reinstalls and gateway migrations:
 - Operational metadata: VIP pool (`VPNAAS_POOL_CIDR`), `telemetry`, `tokens`,
   and (in root CLI mode) `/etc/vpnaas/api.key`.
 
-CLI usage (installed at /usr/local/sbin/vpnaas-backup):
-  sudo vpnaas-backup export  /root/vpnaas-backup.json.gz
-  sudo vpnaas-backup inspect /root/vpnaas-backup.json.gz
-  sudo vpnaas-backup import  /root/vpnaas-backup.json.gz
+Security hardening:
+- Full semantic re-validation of EVERY imported object through `store.validate()`
+  inside a rolled-back SQLite SAVEPOINT + rendered config & nftables check before commit.
+- CA key/cert cryptographic policy validation (`pki.validate_ca_material`).
+- Optional AES-256-GCM + PBKDF2-HMAC-SHA256 passphrase encryption envelope.
+- Cross-process lock + full PKI/env/cred rollback + stale SA termination.
 """
 import argparse
+import base64
 import datetime
 import gzip
 import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from fastapi import HTTPException
 
 BACKUP_FORMAT = 'vpnaas-backup/v1'
+ENCRYPTED_FORMAT = 'vpnaas-backup-encrypted/v1'
 OBJECT_KINDS = ('certs', 'sites', 'connections', 'groups', 'routes', 'users', 'policies')
+# Validation dependency order: certs -> sites -> groups -> routes -> users -> connections -> policies
+_VALIDATION_ORDER = ('certs', 'sites', 'groups', 'routes', 'users', 'connections', 'policies')
 PKI_KEYS = ('ca_cert_pem', 'ca_key_pem', 'server_cert_pem', 'server_key_pem', 'crl_pem')
 DEFAULT_ENV_PATH = Path('/etc/vpnaas/backend.env')
 DEFAULT_API_KEY_PATH = Path('/etc/vpnaas/api.key')
+_KDF_ITERATIONS = 310000
 
 
 def _now_utc_iso() -> str:
@@ -107,18 +117,57 @@ def _update_env_key(path: Path, key: str, value: str):
     _atomic_write_bytes(path, ('\n'.join(out) + '\n').encode('utf-8'), mode=0o600)
 
 
-def _read_optional_pem(path: Path):
-    if not path.exists():
-        return None
-    return path.read_text(encoding='utf-8')
-
-
-def _public_key_bytes(key_or_cert):
-    pub = key_or_cert.public_key()
+def _public_key_bytes(obj) -> bytes:
+    pub = obj.public_key()
     return pub.public_bytes(
         encoding=serialization.Encoding.DER,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
+
+
+def encrypt_bundle(bundle: dict, passphrase: str) -> dict:
+    """Wrap a backup bundle inside an AES-256-GCM + PBKDF2-HMAC-SHA256 envelope."""
+    if not isinstance(passphrase, str) or len(passphrase) < 8:
+        raise HTTPException(422, 'Passphrase enkripsi backup minimal 8 karakter')
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=_KDF_ITERATIONS)
+    key = kdf.derive(passphrase.encode('utf-8'))
+    pt = json.dumps(bundle, separators=(',', ':')).encode('utf-8')
+    ct = AESGCM(key).encrypt(nonce, pt, ENCRYPTED_FORMAT.encode('ascii'))
+    return {
+        'format': ENCRYPTED_FORMAT,
+        'kdf': 'PBKDF2-HMAC-SHA256',
+        'iterations': _KDF_ITERATIONS,
+        'cipher': 'AES-256-GCM',
+        'salt_b64': base64.b64encode(salt).decode('ascii'),
+        'nonce_b64': base64.b64encode(nonce).decode('ascii'),
+        'ciphertext_b64': base64.b64encode(ct).decode('ascii'),
+        'exported_at': bundle.get('exported_at', _now_utc_iso()),
+    }
+
+
+def decrypt_bundle(payload: dict, passphrase: str) -> dict:
+    """Decrypt an AES-256-GCM encrypted backup envelope back into a raw backup bundle."""
+    if not isinstance(payload, dict) or payload.get('format') != ENCRYPTED_FORMAT:
+        return payload
+    if not passphrase:
+        raise HTTPException(422, 'Backup terenkripsi membutuhkan passphrase (X-Backup-Passphrase atau --passphrase)')
+    try:
+        salt = base64.b64decode(payload['salt_b64'])
+        nonce = base64.b64decode(payload['nonce_b64'])
+        ct = base64.b64decode(payload['ciphertext_b64'])
+        iters = int(payload.get('iterations', _KDF_ITERATIONS))
+        if not 100000 <= iters <= 2000000:
+            raise ValueError('Invalid KDF iteration count')
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iters)
+        key = kdf.derive(passphrase.encode('utf-8'))
+        pt = AESGCM(key).decrypt(nonce, ct, ENCRYPTED_FORMAT.encode('ascii'))
+        return json.loads(pt.decode('utf-8'))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(422, 'Gagal mendekripsi backup (passphrase salah atau file rusak)')
 
 
 def export_bundle(
@@ -127,51 +176,40 @@ def export_bundle(
     include_tokens: bool = True,
     include_telemetry: bool = True,
     include_api_key: bool = False,
-    env_path=None,
     api_key_path=None,
 ) -> dict:
-    """Export all VPNaaS resources, PKI files, and operational state as a JSON-serializable dict."""
+    """Export complete VPNaaS backend state into a portable JSON-serializable bundle."""
     import pki
     import pool
     import store
+    import vpn
 
-    env_file = _env_file_path(env_path)
-    env_vals = _parse_env_file(env_file)
-    try:
-        pool_cidr = os.environ.get('VPNAAS_POOL_CIDR') or env_vals.get('VPNAAS_POOL_CIDR') or str(pool.network())
-    except Exception:
-        pool_cidr = os.environ.get('VPNAAS_POOL_CIDR') or env_vals.get('VPNAAS_POOL_CIDR') or ''
-
-    data = {k: [] for k in OBJECT_KINDS}
-    telemetry_rows = []
-    token_rows = []
     with store.lock:
-        for kind in OBJECT_KINDS:
-            cur = store.db.execute('SELECT id, body FROM objects WHERE kind=? ORDER BY id', (kind,))
-            for ident, body_json in cur.fetchall():
-                item = json.loads(body_json)
-                item['id'] = ident
-                data[kind].append(item)
+        data = {kind: store.rows(kind) for kind in OBJECT_KINDS}
+        telemetry = []
         if include_telemetry:
             cur = store.db.execute(
                 'SELECT kind, resource_id, last_connected_at, last_seen_at, last_remote_host '
                 'FROM telemetry ORDER BY kind, resource_id'
             )
-            for kind, rid, lca, lsa, lrh in cur.fetchall():
-                telemetry_rows.append({
-                    'kind': kind,
-                    'resource_id': rid,
-                    'last_connected_at': lca,
-                    'last_seen_at': lsa,
-                    'last_remote_host': lrh,
-                })
+            telemetry = [
+                {
+                    'kind': r[0],
+                    'resource_id': r[1],
+                    'last_connected_at': r[2],
+                    'last_seen_at': r[3],
+                    'last_remote_host': r[4],
+                }
+                for r in cur.fetchall()
+            ]
+        tokens = []
         if include_tokens:
             cur = store.db.execute(
                 'SELECT id, name, token_hash, prefix, role, created_at, expires_at, revoked, last_used_at '
                 'FROM tokens ORDER BY id'
             )
-            for r in cur.fetchall():
-                token_rows.append({
+            tokens = [
+                {
                     'id': r[0],
                     'name': r[1],
                     'token_hash': r[2],
@@ -181,32 +219,37 @@ def export_bundle(
                     'expires_at': r[6],
                     'revoked': int(r[7] or 0),
                     'last_used_at': r[8],
-                })
+                }
+                for r in cur.fetchall()
+            ]
 
     pki_files = {}
     if include_pki:
-        pki_files = {
-            'ca_cert_pem': _read_optional_pem(pki.ca_cert_path()),
-            'ca_key_pem': _read_optional_pem(pki.ca_key_path()),
-            'server_cert_pem': _read_optional_pem(pki.server_cert_path()),
-            'server_key_pem': _read_optional_pem(pki.server_key_path()),
-            'crl_pem': _read_optional_pem(pki.crl_path()),
+        file_map = {
+            'ca_cert_pem': pki.ca_cert_path(),
+            'ca_key_pem': pki.ca_key_path(),
+            'server_cert_pem': pki.server_cert_path(),
+            'server_key_pem': pki.server_key_path(),
+            'crl_pem': pki.crl_path(),
         }
+        for key, path in file_map.items():
+            if path.exists():
+                pki_files[key] = path.read_text(encoding='utf-8')
 
     bundle = {
         'format': BACKUP_FORMAT,
         'schema_version': store.SCHEMA_VERSION,
         'exported_at': _now_utc_iso(),
         'gateway': {
-            'pool_cidr': pool_cidr,
-            'public_ip': os.environ.get('VPNAAS_PUBLIC_IP') or env_vals.get('VPNAAS_PUBLIC_IP', ''),
-            'lan_cidr': os.environ.get('VPNAAS_LAN_CIDR') or env_vals.get('VPNAAS_LAN_CIDR', ''),
+            'pool_cidr': str(pool.network()),
+            'public_ip': vpn.public_ip(),
+            'lan_cidr': vpn.lan_cidr(),
         },
-        'counts': {k: len(data[k]) for k in OBJECT_KINDS},
+        'counts': {kind: len(data[kind]) for kind in OBJECT_KINDS},
         'data': data,
-        'telemetry': telemetry_rows,
-        'tokens': token_rows,
         'pki_files': pki_files,
+        'telemetry': telemetry,
+        'tokens': tokens,
     }
     if include_api_key:
         kp = _api_key_file_path(api_key_path)
@@ -217,8 +260,52 @@ def export_bundle(
     return bundle
 
 
+def _validate_cert_record(ident: int, body: dict, seen_active_sans: set) -> dict:
+    """Validate an imported leaf certificate row inside `data.certs`."""
+    import pki
+    import store
+    if not isinstance(body, dict):
+        raise HTTPException(422, f'data.certs[{ident}] harus berupa object')
+    try:
+        name = store.safe(body.get('name'))
+    except ValueError:
+        raise HTTPException(422, f'data.certs[{ident}].name tidak valid')
+    target_type = body.get('target_type', 'user')
+    if target_type not in ('user', 'site'):
+        raise HTTPException(422, f'data.certs[{ident}].target_type harus user atau site')
+    san = pki.validate_san(body.get('san', ''))
+    cert_pem = body.get('cert_pem', '')
+    if not isinstance(cert_pem, str) or 'BEGIN CERTIFICATE' not in cert_pem:
+        raise HTTPException(422, f'data.certs[{ident}].cert_pem tidak valid')
+    try:
+        cert_obj = x509.load_pem_x509_certificate(cert_pem.encode('utf-8'))
+    except Exception as exc:
+        raise HTTPException(422, f'data.certs[{ident}].cert_pem rusak: {exc}')
+    key_pem = body.get('private_key_pem')
+    if key_pem:
+        try:
+            key_obj = serialization.load_pem_private_key(key_pem.encode('utf-8'), password=None)
+            if _public_key_bytes(cert_obj) != _public_key_bytes(key_obj):
+                raise ValueError('cert/key mismatch')
+        except Exception as exc:
+            raise HTTPException(422, f'data.certs[{ident}].private_key_pem tidak valid: {exc}')
+    revoked = bool(body.get('revoked', False))
+    if not revoked:
+        cf = san.casefold()
+        if cf in seen_active_sans:
+            raise HTTPException(422, f"Duplikat SAN aktif '{san}' di dalam backup")
+        seen_active_sans.add(cf)
+    clean = dict(body)
+    clean['name'] = name
+    clean['san'] = san
+    clean['target_type'] = target_type
+    clean['revoked'] = revoked
+    return clean
+
+
 def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
     """Strictly validate backup structure, IDs, VIP pool compatibility, and PKI PEM pairs."""
+    import pki
     import pool
 
     if not isinstance(bundle, dict):
@@ -251,24 +338,19 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
             body = {k: v for k, v in item.items() if k != 'id'}
             normalized[kind].append((ident, body))
 
-    # Validate target VIP pool and user VIP leases
+    # Validate target VIP pool and user VIP leases without mutating global env
     gw = bundle.get('gateway') or {}
     if not isinstance(gw, dict):
         raise HTTPException(422, 'Field gateway harus berupa object')
     pool_cidr = (gw.get('pool_cidr') or '').strip()
     if pool_cidr:
-        old_env = os.environ.get('VPNAAS_POOL_CIDR')
         try:
-            os.environ['VPNAAS_POOL_CIDR'] = pool_cidr
-            target_pool = pool.network()
+            target_pool = ipaddress.IPv4Network(pool_cidr, strict=True)
+            if not (16 <= target_pool.prefixlen <= 28) or not target_pool.is_private:
+                raise ValueError('pool_cidr harus subnet privat /16../28')
             pool_cidr = str(target_pool)
         except Exception as exc:
             raise HTTPException(422, f'gateway.pool_cidr tidak valid: {exc}')
-        finally:
-            if old_env is None:
-                os.environ.pop('VPNAAS_POOL_CIDR', None)
-            else:
-                os.environ['VPNAAS_POOL_CIDR'] = old_env
     else:
         target_pool = pool.network()
 
@@ -292,7 +374,7 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
                 raise HTTPException(422, f'Duplikat VIP {v} pada backup')
             used_vips.add(v)
 
-    # Validate PKI PEM material before touching disk
+    # Validate PKI PEM material & CA cryptographic policy before touching disk
     pki_files = bundle.get('pki_files') or {}
     if not isinstance(pki_files, dict):
         raise HTTPException(422, 'Field pki_files harus berupa object')
@@ -305,13 +387,7 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
         if bool(ca_c) != bool(ca_k):
             raise HTTPException(422, 'ca_cert_pem dan ca_key_pem harus ada berpasangan')
         if ca_c and ca_k:
-            try:
-                cert_obj = x509.load_pem_x509_certificate(ca_c.encode('utf-8'))
-                key_obj = serialization.load_pem_private_key(ca_k.encode('utf-8'), password=None)
-                if _public_key_bytes(cert_obj) != _public_key_bytes(key_obj):
-                    raise ValueError('CA cert and key mismatch')
-            except Exception as exc:
-                raise HTTPException(422, f'PKI CA cert/key tidak valid: {exc}')
+            pki.validate_ca_material(ca_c, ca_k)
             validated_pki['ca_cert_pem'] = ca_c
             validated_pki['ca_key_pem'] = ca_k
 
@@ -324,6 +400,9 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
                 key_obj = serialization.load_pem_private_key(srv_k.encode('utf-8'), password=None)
                 if _public_key_bytes(cert_obj) != _public_key_bytes(key_obj):
                     raise ValueError('Server cert and key mismatch')
+                pki._validate_public_key_strength(cert_obj.public_key(), label='Server key')
+            except HTTPException:
+                raise
             except Exception as exc:
                 raise HTTPException(422, f'PKI Server cert/key tidak valid: {exc}')
             validated_pki['server_cert_pem'] = srv_c
@@ -368,6 +447,124 @@ def validate_bundle(bundle: dict, *, restore_pki: bool = True) -> dict:
     }
 
 
+def _re_validate_objects_in_db(parsed: dict, check_nft: bool = False) -> dict:
+    """Re-validate EVERY imported object through `store.validate()` inside an active DB transaction.
+
+    Prevents nftables/swanctl config injection via crafted backup JSON (`BAK-01`, `BAK-02`).
+    """
+    import store
+    import vpn
+
+    cleaned = {k: [] for k in OBJECT_KINDS}
+    store.db.execute('DELETE FROM objects')
+
+    # 1. Validate & insert certs first (dependency for pubkey/eap-tls sites & users)
+    seen_sans = set()
+    for ident, body in parsed['objects']['certs']:
+        c_clean = _validate_cert_record(ident, body, seen_sans)
+        store.db.execute('INSERT INTO objects(id, kind, body) VALUES(?,?,?)', (ident, 'certs', json.dumps(c_clean)))
+        cleaned['certs'].append((ident, c_clean))
+
+    # 2. Validate & insert sites (strip peer_sites on first pass so forward references validate cleanly, then re-check)
+    deferred_peers = []
+    for ident, body in parsed['objects']['sites']:
+        b_copy = dict(body)
+        peers = b_copy.pop('peer_sites', [])
+        if peers:
+            deferred_peers.append((ident, peers))
+        b_copy['peer_sites'] = []
+        try:
+            v = store.validate('sites', b_copy)
+        except HTTPException as exc:
+            raise HTTPException(422, f'Backup sites[{ident}] tidak valid: {exc.detail}')
+        store.db.execute('INSERT INTO objects(id, kind, body) VALUES(?,?,?)', (ident, 'sites', json.dumps(v)))
+        cleaned['sites'].append((ident, v))
+
+    if deferred_peers:
+        valid_sids = {ident for ident, _ in cleaned['sites']}
+        updated_sites = []
+        peer_map = dict(deferred_peers)
+        for ident, v in cleaned['sites']:
+            if ident in peer_map:
+                raw_p = peer_map[ident]
+                if not isinstance(raw_p, list) or any(type(p) is not int or p not in valid_sids or p == ident for p in raw_p):
+                    raise HTTPException(422, f'Backup sites[{ident}].peer_sites tidak valid')
+                v = dict(v, peer_sites=raw_p)
+                store.db.execute('UPDATE objects SET body=? WHERE id=?', (json.dumps(v), ident))
+            updated_sites.append((ident, v))
+        cleaned['sites'] = updated_sites
+
+    # 3. Validate & insert remaining kinds in dependency order
+    for kind in ('groups', 'routes', 'users', 'connections', 'policies'):
+        for ident, body in parsed['objects'][kind]:
+            b_copy = dict(body)
+            # Preserve persisted VIP leases for users while stripping internal fields before store.validate()
+            saved_vip = b_copy.pop('virtual_ip', None) if kind == 'users' else None
+            saved_extras = b_copy.pop('extra_virtual_ips', None) if kind == 'users' else None
+            try:
+                v = store.validate(kind, b_copy)
+            except HTTPException as exc:
+                raise HTTPException(422, f'Backup {kind}[{ident}] tidak valid: {exc.detail}')
+            if kind == 'users':
+                if saved_vip:
+                    v['virtual_ip'] = saved_vip
+                if isinstance(saved_extras, list):
+                    v['extra_virtual_ips'] = saved_extras
+            store.db.execute('INSERT INTO objects(id, kind, body) VALUES(?,?,?)', (ident, kind, json.dumps(v)))
+            cleaned[kind].append((ident, v))
+
+    # 4. Dry-render swanctl.conf & nftables rules to verify 100% syntactic & sanitizer safety
+    conns = store.rows('connections')
+    users = store.rows('users')
+    pols = store.rows('policies')
+    sites = store.rows('sites')
+    groups = store.rows('groups')
+    certs = store.rows('certs')
+    routes = store.rows('routes')
+    try:
+        vpn.render(conns, users, sites=sites, groups=groups, policies=pols, certs=certs, routes=routes)
+        rules = vpn.firewall(conns, users, pols, sites=sites, groups=groups, routes=routes)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, f'Konfigurasi hasil render backup tidak valid: {exc}')
+
+    if check_nft and os.environ.get('VPNAAS_DRY_RUN') != '1':
+        try:
+            exists = subprocess.run(['nft', 'list', 'table', 'inet', 'vpnaas'], capture_output=True).returncode == 0
+            batch = ('delete table inet vpnaas\n' if exists else '') + rules
+            vpn.run(['nft', '--check', '-f', '-'], input=batch)
+        except Exception as exc:
+            raise HTTPException(422, f'Validasi nftables backup gagal: {exc}')
+
+    return cleaned
+
+
+def semantic_validate_bundle(bundle: dict, *, restore_pki: bool = True, check_nft: bool = True) -> dict:
+    """Validate structure AND run full `store.validate()` + render/nft check inside a rolled-back SAVEPOINT."""
+    import network
+    import store
+
+    parsed = validate_bundle(bundle, restore_pki=restore_pki)
+    with store.lock, network.configuration_lock():
+        prev_pool_env = os.environ.get('VPNAAS_POOL_CIDR')
+        try:
+            if parsed['pool_cidr']:
+                os.environ['VPNAAS_POOL_CIDR'] = parsed['pool_cidr']
+            store.db.execute('SAVEPOINT vpnaas_backup_check')
+            try:
+                _re_validate_objects_in_db(parsed, check_nft=check_nft)
+            finally:
+                store.db.execute('ROLLBACK TO SAVEPOINT vpnaas_backup_check')
+                store.db.execute('RELEASE SAVEPOINT vpnaas_backup_check')
+        finally:
+            if prev_pool_env is None:
+                os.environ.pop('VPNAAS_POOL_CIDR', None)
+            else:
+                os.environ['VPNAAS_POOL_CIDR'] = prev_pool_env
+    return parsed
+
+
 def _sync_sqlite_sequence(conn, table: str):
     row = conn.execute(f'SELECT MAX(id) FROM {table}').fetchone()
     max_id = row[0] if row and row[0] is not None else 0
@@ -382,17 +579,19 @@ def import_bundle(
     bundle: dict,
     *,
     restore_pki: bool = True,
-    restore_tokens: bool = True,
+    restore_tokens: bool = False,
     restore_telemetry: bool = True,
     restore_api_key: bool = False,
     apply_vpn: bool = True,
     env_path=None,
     api_key_path=None,
 ) -> dict:
-    """Atomically restore all VPNaaS resources, PKI files, pool, telemetry, and tokens."""
+    """Atomically validate and restore all VPNaaS resources, PKI files, pool, telemetry, and tokens."""
+    import network
     import pki
     import pool
     import store
+    import vpn
 
     parsed = validate_bundle(bundle, restore_pki=restore_pki)
     env_file = _env_file_path(env_path)
@@ -406,8 +605,9 @@ def import_bundle(
         'crl_pem': (pki.crl_path(), 0o644),
     }
 
-    with store.lock:
-        # Capture previous disk state for full rollback if apply/commit fails.
+    with store.lock, network.configuration_lock():
+        prev_users = store.rows('users')
+        prev_sites = store.rows('sites')
         prev_env_bytes = env_file.read_bytes() if env_file.exists() else None
         prev_pool_env = os.environ.get('VPNAAS_POOL_CIDR')
         prev_api_key_bytes = key_file.read_bytes() if key_file.exists() else None
@@ -416,13 +616,15 @@ def import_bundle(
         pki_restored = []
         api_key_restored = False
         try:
-            # 1. Restore VIP pool env before pool.migrate() & vpn.apply()
             if parsed['pool_cidr']:
                 os.environ['VPNAAS_POOL_CIDR'] = parsed['pool_cidr']
                 if env_file.exists():
                     _update_env_key(env_file, 'VPNAAS_POOL_CIDR', parsed['pool_cidr'])
 
-            # 2. Restore PKI files atomically
+            # Re-validate every single object through store.validate() before touching disk/VPN!
+            _re_validate_objects_in_db(parsed, check_nft=False)
+            _sync_sqlite_sequence(store.db, 'objects')
+
             if restore_pki and parsed['pki_files']:
                 for k, (target_path, mode) in pki_targets.items():
                     pem = parsed['pki_files'].get(k)
@@ -430,25 +632,13 @@ def import_bundle(
                         _atomic_write_bytes(target_path, pem.encode('utf-8'), mode=mode)
                         pki_restored.append(k)
                     elif k == 'crl_pem' and 'ca_cert_pem' in parsed['pki_files'] and target_path.exists():
-                        # Remove stale CRL from a different CA when restoring CA without CRL.
                         target_path.unlink()
 
-            # 3. Optionally restore /etc/vpnaas/api.key (CLI mode)
             if restore_api_key and parsed['api_key']:
                 key_val = parsed['api_key'].strip()
                 if key_val:
                     _atomic_write_bytes(key_file, (key_val + '\n').encode('utf-8'), mode=0o600)
                     api_key_restored = True
-
-            # 4. Restore SQLite tables inside one transaction preserving exact IDs
-            store.db.execute('DELETE FROM objects')
-            for kind in OBJECT_KINDS:
-                for ident, body in parsed['objects'][kind]:
-                    store.db.execute(
-                        'INSERT INTO objects(id, kind, body) VALUES(?,?,?)',
-                        (ident, kind, json.dumps(body)),
-                    )
-            _sync_sqlite_sequence(store.db, 'objects')
 
             if restore_telemetry:
                 store.db.execute('DELETE FROM telemetry')
@@ -472,8 +662,7 @@ def import_bundle(
                     )
                 _sync_sqlite_sequence(store.db, 'tokens')
 
-            # Validate VIP leases inside the transaction (without premature commit before vpn.apply()).
-            # If any legacy user lacks virtual_ip or extra_virtual_ips, allocate them cleanly before apply.
+            # Ensure all imported users have valid VIP leases without premature commit.
             users_rows = [(i, json.loads(b)) for i, b in store.db.execute("SELECT id, body FROM objects WHERE kind='users' ORDER BY id")]
             used_vips = {
                 v for _, u in users_rows
@@ -506,18 +695,32 @@ def import_bundle(
                 if changed:
                     store.db.execute('UPDATE objects SET body=? WHERE id=?', (json.dumps(u), ident))
 
-            # 5. Apply strongSwan credentials, swanctl.conf, nftables, and static routes
             if apply_vpn and os.environ.get('VPNAAS_DRY_RUN') != '1':
                 if pki_restored:
                     pki.reload_creds()
-                from vpn import apply
-                apply()
+                vpn.apply()
+                # Terminate old SAs for users/sites removed or whose credentials changed (BAK-06).
+                new_users = {u['id']: u for u in store.rows('users')}
+                new_sites = {s['id']: s for s in store.rows('sites')}
+                for pu in prev_users:
+                    nu = new_users.get(pu['id'])
+                    if not nu or not nu.get('enabled', True) or nu.get('password') != pu.get('password') or nu.get('cert_id') != pu.get('cert_id') or nu.get('username') != pu.get('username'):
+                        try:
+                            vpn.revoke('users', pu['id'], row=pu)
+                        except Exception:
+                            pass
+                for ps in prev_sites:
+                    ns = new_sites.get(ps['id'])
+                    if not ns or not ns.get('enabled', True) or ns.get('psk') != ps.get('psk') or ns.get('cert_id') != ps.get('cert_id') or ns.get('ike_id') != ps.get('ike_id'):
+                        try:
+                            vpn.revoke('sites', ps['id'])
+                        except Exception:
+                            pass
 
-            store.audit('import', 'backup', None)
+            store.audit('import', 'backup', None, detail={'counts': {k: len(parsed['objects'][k]) for k in OBJECT_KINDS}, 'restore_pki': restore_pki, 'restore_tokens': restore_tokens})
             store.db.commit()
         except Exception:
             store.db.rollback()
-            # Roll back disk files & env var cleanly
             if prev_pool_env is None:
                 os.environ.pop('VPNAAS_POOL_CIDR', None)
             else:
@@ -541,6 +744,11 @@ def import_bundle(
                         target_path.unlink()
                 except Exception:
                     pass
+            if pki_restored and os.environ.get('VPNAAS_DRY_RUN') != '1':
+                try:
+                    pki.reload_creds()
+                except Exception:
+                    pass
             raise
 
     return {
@@ -555,9 +763,9 @@ def import_bundle(
     }
 
 
-def summary_of_bundle(bundle: dict) -> dict:
-    """Non-secret inspection summary of a backup bundle."""
-    parsed = validate_bundle(bundle, restore_pki=True)
+def summary_of_bundle(bundle: dict, *, check_semantics: bool = True, restore_pki: bool = True) -> dict:
+    """Non-secret inspection summary (including full semantic & nftables validation by default)."""
+    parsed = semantic_validate_bundle(bundle, restore_pki=restore_pki) if check_semantics else validate_bundle(bundle, restore_pki=restore_pki)
     gw = bundle.get('gateway') or {}
     return {
         'format': bundle.get('format'),
@@ -576,16 +784,20 @@ def summary_of_bundle(bundle: dict) -> dict:
     }
 
 
-def read_bundle_file(path: Path) -> dict:
+def read_bundle_file(path: Path, passphrase: str = '') -> dict:
     raw = Path(path).read_bytes()
     if raw[:2] == b'\x1f\x8b':
         raw = gzip.decompress(raw)
-    return json.loads(raw.decode('utf-8'))
+    data = json.loads(raw.decode('utf-8'))
+    if isinstance(data, dict) and data.get('format') == ENCRYPTED_FORMAT:
+        return decrypt_bundle(data, passphrase)
+    return data
 
 
-def write_bundle_file(path: Path, bundle: dict):
+def write_bundle_file(path: Path, bundle: dict, passphrase: str = ''):
     out = Path(path)
-    payload = (json.dumps(bundle, indent=2, sort_keys=False) + '\n').encode('utf-8')
+    to_write = encrypt_bundle(bundle, passphrase) if passphrase else bundle
+    payload = (json.dumps(to_write, indent=2, sort_keys=False) + '\n').encode('utf-8')
     if out.suffix == '.gz' or out.name.endswith('.json.gz'):
         payload = gzip.compress(payload, compresslevel=6)
     _atomic_write_bytes(out, payload, mode=0o600)
@@ -605,7 +817,6 @@ def _restart_api_service():
 
 
 def main(argv=None) -> int:
-    # Ensure sibling backend modules are importable even when invoked directly from repo checkout.
     src_dir = str(Path(__file__).resolve().parent)
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
@@ -622,6 +833,7 @@ def main(argv=None) -> int:
     p_exp.add_argument('--no-tokens', action='store_true', help='Skip API tokens')
     p_exp.add_argument('--no-telemetry', action='store_true', help='Skip last_connected telemetry')
     p_exp.add_argument('--no-api-key', action='store_true', help='Do not include /etc/vpnaas/api.key')
+    p_exp.add_argument('--passphrase', default='', help='Optional AES-256-GCM passphrase to encrypt the backup archive')
 
     p_imp = sub.add_parser('import', help='Atomically import & apply a VPNaaS backup bundle')
     p_imp.add_argument('input', help='Backup file path (.json.gz or .json)')
@@ -630,10 +842,12 @@ def main(argv=None) -> int:
     p_imp.add_argument('--no-telemetry', action='store_true', help='Do not overwrite telemetry')
     p_imp.add_argument('--keep-api-key', action='store_true', help='Keep current /etc/vpnaas/api.key instead of restoring from backup')
     p_imp.add_argument('--no-restart', action='store_true', help='Do not restart vpnaas-api.service after import')
-    p_imp.add_argument('--dry-run', action='store_true', help='Validate bundle only without modifying DB/PKI')
+    p_imp.add_argument('--dry-run', action='store_true', help='Validate bundle semantically without modifying DB/PKI')
+    p_imp.add_argument('--passphrase', default='', help='Passphrase if backup file is encrypted')
 
     p_ins = sub.add_parser('inspect', help='Validate and show non-secret summary of a backup file')
     p_ins.add_argument('input', help='Backup file path (.json.gz or .json)')
+    p_ins.add_argument('--passphrase', default='', help='Passphrase if backup file is encrypted')
 
     args = parser.parse_args(argv)
     _load_env_into_process()
@@ -646,9 +860,10 @@ def main(argv=None) -> int:
             include_api_key=not args.no_api_key,
         )
         out = Path(args.output)
-        write_bundle_file(out, bundle)
+        write_bundle_file(out, bundle, passphrase=args.passphrase)
         print(json.dumps({
             'exported': True,
+            'encrypted': bool(args.passphrase),
             'file': str(out),
             'counts': bundle['counts'],
             'pool_cidr': bundle['gateway']['pool_cidr'],
@@ -658,14 +873,14 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == 'inspect':
-        bundle = read_bundle_file(Path(args.input))
+        bundle = read_bundle_file(Path(args.input), passphrase=args.passphrase)
         print(json.dumps(summary_of_bundle(bundle), indent=2))
         return 0
 
     if args.cmd == 'import':
-        bundle = read_bundle_file(Path(args.input))
+        bundle = read_bundle_file(Path(args.input), passphrase=args.passphrase)
         if args.dry_run:
-            print(json.dumps({'dry_run': True, 'valid': True, **summary_of_bundle(bundle)}, indent=2))
+            print(json.dumps({'dry_run': True, 'valid': True, **summary_of_bundle(bundle, restore_pki=not args.no_pki)}, indent=2))
             return 0
         result = import_bundle(
             bundle,

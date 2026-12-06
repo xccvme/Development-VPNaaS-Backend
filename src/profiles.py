@@ -1,10 +1,11 @@
 """Multi-platform C2S IKEv2 client profile generators.
 
 Supports:
-- json:         Standard JSON profile (backward compatible with existing clients/UI)
+- json:         Standard JSON profile (password omitted by default; opt-in admin vault)
 - mobileconfig: Apple Configuration Profile XML (.mobileconfig) for macOS / iOS / iPadOS
 - sswan:        strongSwan Android VPN Client JSON profile (.sswan)
 - windows:      Windows Native IKEv2 PowerShell setup script (.ps1)
+- manual:       Universal manual configuration parameter sheet (.conf)
 """
 import base64
 import ipaddress
@@ -30,14 +31,54 @@ def _pem_to_der_b64(pem: str) -> str:
     return ''.join(lines)
 
 
-def build_json_profile(user, ca_pem: str, eff_cidrs: list, cert_row=None) -> dict:
+def _client_crypto_params():
+    from store import crypto_profile
+    prof = crypto_profile()
+    if prof in ('fips', 'cnsa'):
+        return {
+            'profile': prof,
+            'apple_enc': 'AES-256-GCM',
+            'apple_int': 'SHA2-384',
+            'apple_dh': 20,
+            'apple_pfs': 1,
+            'sswan_ike': 'aes256gcm16-prfsha384-ecp384',
+            'sswan_esp': 'aes256gcm16-ecp384',
+            'win_auth_xf': 'GCMAES256',
+            'win_cipher_xf': 'GCMAES256',
+            'win_enc': 'AES256',
+            'win_int': 'SHA384',
+            'win_dh': 'ECP384',
+            'win_pfs': 'ECP384',
+            'manual_ike': 'aes256gcm16-prfsha384-ecp384, aes256-sha384-ecp384 (ECP384 / DH20)',
+            'manual_esp': 'aes256gcm16-ecp384, aes256-sha384-ecp384 (PFS ECP384)',
+        }
+    return {
+        'profile': 'compat',
+        'apple_enc': 'AES-256',
+        'apple_int': 'SHA2-256',
+        'apple_dh': 14,
+        'apple_pfs': 0,
+        'sswan_ike': 'aes256-sha256-modp2048',
+        'sswan_esp': 'aes256-sha256',
+        'win_auth_xf': 'SHA256128',
+        'win_cipher_xf': 'AES256',
+        'win_enc': 'AES256',
+        'win_int': 'SHA256',
+        'win_dh': 'Group14',
+        'win_pfs': 'None',
+        'manual_ike': 'aes256-sha256-modp2048, aes128-sha256-modp2048 (DH14; also accepts ECP384/MODP3072)',
+        'manual_esp': 'aes256-sha256, aes128-sha256 (also accepts PFS ECP384/MODP3072)',
+    }
+
+
+def build_json_profile(user, ca_pem: str, eff_cidrs: list, cert_row=None, groups=None, include_password: bool = False) -> dict:
     from vpn import vip, full_dns, public_ip
-    mode = user.get('traffic_mode', 'split')
+    from store import effective_user_policy
+    mode, _ = effective_user_policy(user, groups=groups)
     srv = os.environ.get('VPNAAS_PUBLIC_IP') or public_ip()
     auth_method = user.get('auth_method', 'eap-mschapv2')
     data = {
         'username': user['username'],
-        'password': user.get('password', ''),
         'auth_method': auth_method,
         'traffic_mode': mode,
         'server': srv,
@@ -46,6 +87,8 @@ def build_json_profile(user, ca_pem: str, eff_cidrs: list, cert_row=None) -> dic
         'allowed_cidrs': eff_cidrs,
         'ca_certificate': ca_pem,
     }
+    if include_password and auth_method == 'eap-mschapv2' and user.get('password'):
+        data['password'] = user['password']
     if mode == 'full':
         data['dns'] = full_dns()
     if cert_row and auth_method in ('pubkey', 'eap-tls'):
@@ -63,6 +106,8 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
     server_id = profile['server_id']
     mode = profile['traffic_mode']
     auth_method = profile.get('auth_method', 'eap-mschapv2')
+    client_id = profile.get('client_id', user)
+    crypto = _client_crypto_params()
 
     root_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f'vpnaas.profile.{server}.{user}'))
     vpn_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f'vpnaas.vpn.{server}.{user}'))
@@ -114,7 +159,7 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
         <key>PayloadCertificateUUID</key>
         <string>{p12_uuid}</string>
         <key>LocalIdentifier</key>
-        <string>{esc(profile.get("client_id", user))}</string>'''
+        <string>{esc(client_id)}</string>'''
     elif auth_method == 'eap-tls':
         auth_xml = f'''        <key>AuthenticationMethod</key>
         <string>Certificate</string>
@@ -122,13 +167,17 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
         <integer>1</integer>
         <key>PayloadCertificateUUID</key>
         <string>{p12_uuid}</string>
+        <key>LocalIdentifier</key>
+        <string>{esc(client_id)}</string>
         <key>AuthName</key>
-        <string>{esc(user)}</string>'''
+        <string>{esc(client_id)}</string>'''
     else:
         auth_xml = f'''        <key>AuthenticationMethod</key>
         <string>None</string>
         <key>ExtendedAuthEnabled</key>
         <integer>1</integer>
+        <key>LocalIdentifier</key>
+        <string>{esc(user)}</string>
         <key>AuthName</key>
         <string>{esc(user)}</string>'''
 
@@ -193,26 +242,26 @@ def build_mobileconfig(profile: dict, p12_bytes: bytes = None) -> tuple:
         <key>DisableMOBIKE</key>
         <integer>0</integer>
         <key>EnablePFS</key>
-        <integer>0</integer>
+        <integer>{crypto["apple_pfs"]}</integer>
         <key>IKESecurityAssociationParameters</key>
         <dict>
           <key>EncryptionAlgorithm</key>
-          <string>AES-256</string>
+          <string>{crypto["apple_enc"]}</string>
           <key>IntegrityAlgorithm</key>
-          <string>SHA2-256</string>
+          <string>{crypto["apple_int"]}</string>
           <key>DiffieHellmanGroup</key>
-          <integer>14</integer>
+          <integer>{crypto["apple_dh"]}</integer>
           <key>LifeTimeInMinutes</key>
           <integer>480</integer>
         </dict>
         <key>ChildSecurityAssociationParameters</key>
         <dict>
           <key>EncryptionAlgorithm</key>
-          <string>AES-256</string>
+          <string>{crypto["apple_enc"]}</string>
           <key>IntegrityAlgorithm</key>
-          <string>SHA2-256</string>
+          <string>{crypto["apple_int"]}</string>
           <key>DiffieHellmanGroup</key>
-          <integer>14</integer>
+          <integer>{crypto["apple_dh"]}</integer>
           <key>LifeTimeInMinutes</key>
           <integer>120</integer>
         </dict>
@@ -256,6 +305,8 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
     server = profile['server']
     auth_method = profile.get('auth_method', 'eap-mschapv2')
     mode = profile['traffic_mode']
+    client_id = profile.get('client_id', user)
+    crypto = _client_crypto_params()
 
     sswan_type = {
         'eap-mschapv2': 'ikev2-eap',
@@ -273,8 +324,8 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
             'certreq': True,
         },
         'local': {},
-        'ike-proposal': 'aes256-sha256-modp2048',
-        'esp-proposal': 'aes256-sha256',
+        'ike-proposal': crypto['sswan_ike'],
+        'esp-proposal': crypto['sswan_esp'],
         'mtu': 1360,
         'ipv6-transport': False,
         'split-tunneling': {
@@ -287,14 +338,16 @@ def build_sswan(profile: dict, p12_bytes: bytes = None) -> tuple:
     if auth_method == 'eap-mschapv2':
         doc['local']['eap_id'] = user
     elif auth_method == 'eap-tls':
-        doc['local']['eap_id'] = user
+        doc['local']['eap_id'] = client_id
+        doc['local']['id'] = client_id
         if p12_bytes:
             doc['local']['p12'] = base64.b64encode(p12_bytes).decode('ascii')
     else:
-        doc['local']['id'] = profile.get('client_id', user)
+        doc['local']['id'] = client_id
         if p12_bytes:
             doc['local']['p12'] = base64.b64encode(p12_bytes).decode('ascii')
     if mode != 'full':
+        # Official strongSwan Android .sswan schema expects an array of CIDR strings.
         doc['split-tunneling']['subnets'] = list(profile.get('allowed_cidrs', []))
     elif profile.get('dns'):
         doc['dns-servers'] = list(profile.get('dns', []))
@@ -312,13 +365,31 @@ def build_windows_ps1(profile: dict) -> tuple:
     ca_pem = profile.get('ca_certificate', '').strip()
     cidrs = [str(ipaddress.IPv4Network(c, strict=False)) for c in profile.get('allowed_cidrs', [])]
     conn_name = f'VPNaaS-{user}'
+    crypto = _client_crypto_params()
 
-    auth_flag = 'MachineCertificate' if auth_method == 'pubkey' else 'Eap'
     cert_note = ''
     if auth_method == 'pubkey':
         cert_note = '# Catatan X.509: Import bundle .p12 client ke Cert:\\LocalMachine\\My sebelum Connect.\n'
+        add_vpn_block = (
+            'Add-VpnConnection -Name $ConnName -ServerAddress $Server -TunnelType Ikev2 '
+            '-AuthenticationMethod MachineCertificate -EncryptionLevel Required -Force'
+        )
     elif auth_method == 'eap-tls':
-        cert_note = '# Catatan EAP-TLS: Import bundle .p12 client ke Cert:\\CurrentUser\\My dan pilih Smart Card/Certificate pada EAP.\n'
+        cert_note = (
+            '# Catatan EAP-TLS: Import bundle .p12 client ke Cert:\\CurrentUser\\My sebelum Connect.\n'
+            f'# Identitas sertifikat (SAN): {profile.get("client_id", user)}\n'
+        )
+        add_vpn_block = (
+            '$EapCfg = New-EapConfiguration -Tls -VerifyServerIdentity -UserCertificate\n'
+            'Add-VpnConnection -Name $ConnName -ServerAddress $Server -TunnelType Ikev2 '
+            '-AuthenticationMethod Eap -EapConfigXmlStream $EapCfg.EapConfigXmlStream '
+            '-EncryptionLevel Required -Force'
+        )
+    else:
+        add_vpn_block = (
+            'Add-VpnConnection -Name $ConnName -ServerAddress $Server -TunnelType Ikev2 '
+            '-AuthenticationMethod Eap -EncryptionLevel Required -Force'
+        )
 
     split_bool = '$true' if mode != 'full' else '$false'
     if mode != 'full' and cidrs:
@@ -339,7 +410,7 @@ def build_windows_ps1(profile: dict) -> tuple:
 
     ps1 = f'''#Requires -RunAsAdministrator
 # VPNaaS Windows Native IKEv2 Setup - {user}
-# Jalankan di PowerShell (Run as Administrator). Password dimasukkan saat Connect.
+# Jalankan di PowerShell (Run as Administrator). Password tidak pernah disimpan di script ini.
 {cert_note}$ErrorActionPreference = 'Stop'
 $ConnName = '{conn_name}'
 $Server   = '{server}'
@@ -352,6 +423,9 @@ if ($CaPem.Trim().Length -gt 0) {{
     $TempCa = Join-Path $env:TEMP "vpnaas-ca-{_safe_filename(user)}.cer"
     [IO.File]::WriteAllText($TempCa, $CaPem, [Text.Encoding]::ASCII)
     try {{
+        $CaObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($TempCa)
+        $Sha256 = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($CaObj.RawData)).Replace('-', ':')
+        Write-Host "Installing VPNaaS Root CA: $($CaObj.Subject) (SHA-256: $Sha256)"
         Import-Certificate -FilePath $TempCa -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null
     }} catch {{
         certutil -addstore -f Root $TempCa | Out-Null
@@ -366,10 +440,10 @@ if ($existing -and $existing.ConnectionStatus -ne 'Disconnected') {{
     throw "Putuskan koneksi '$ConnName' terlebih dahulu sebelum menjalankan script ini."
 }}
 Remove-VpnConnection -Name $ConnName -Force -ErrorAction SilentlyContinue
-Add-VpnConnection -Name $ConnName -ServerAddress $Server -TunnelType Ikev2 -AuthenticationMethod {auth_flag} -EncryptionLevel Required -Force
+{add_vpn_block}
 
-# 3. Pengaturan kriptografi IPsec (FIPS: AES256 / SHA256 / DH Group 14 / No PFS)
-Set-VpnConnectionIPsecConfiguration -ConnectionName $ConnName -AuthenticationTransformConstants SHA256128 -CipherTransformConstants AES256 -EncryptionMethod AES256 -IntegrityCheckMethod SHA256 -DHGroup Group14 -PfsGroup None -Force
+# 3. Pengaturan kriptografi IPsec (profile={crypto["profile"]})
+Set-VpnConnectionIPsecConfiguration -ConnectionName $ConnName -AuthenticationTransformConstants {crypto["win_auth_xf"]} -CipherTransformConstants {crypto["win_cipher_xf"]} -EncryptionMethod {crypto["win_enc"]} -IntegrityCheckMethod {crypto["win_int"]} -DHGroup {crypto["win_dh"]} -PfsGroup {crypto["win_pfs"]} -Force
 
 # 4. Set Split Tunneling
 Set-VpnConnection -Name $ConnName -SplitTunneling {split_bool}
@@ -392,9 +466,10 @@ def build_manual_conf(profile: dict) -> tuple:
     auth_method = profile.get('auth_method', 'eap-mschapv2')
     cidrs = profile.get('allowed_cidrs', [])
     dns_list = profile.get('dns', [])
+    crypto = _client_crypto_params()
 
     auth_desc = {
-        'eap-mschapv2': 'EAP-MSCHAPv2 (Username & Password + Server Root CA)',
+        'eap-mschapv2': 'EAP-MSCHAPv2 (Username & Password + Server Root CA; non-FIPS)',
         'pubkey': 'X.509 Mutual Certificate (Client Cert + Root CA)',
         'eap-tls': 'EAP-TLS (Client Certificate + Root CA)',
     }.get(auth_method, auth_method)
@@ -410,7 +485,7 @@ def build_manual_conf(profile: dict) -> tuple:
         '[GATEWAY_SERVER]',
         f'server_address     = {server}',
         f'remote_id          = {server_id}',
-        'protocol           = IPsec/IKEv2 (FIPS 140-2/140-3 aligned)',
+        'protocol           = IPsec/IKEv2 (NIST-approved crypto presets)',
         'udp_ports          = 500, 4500 (NAT-Traversal)',
         '',
         '[AUTHENTICATION]',
@@ -423,17 +498,17 @@ def build_manual_conf(profile: dict) -> tuple:
         lines += [
             f'client_id          = {profile.get("client_id", user)}',
             f'client_cert_serial = {profile.get("client_serial", "-")}',
-            'client_cert_files  = Unduh Client Cert (.p12 atau .crt + .key) dari menu Configure/PKI',
+            'client_cert_files  = Unduh Client Cert (.p12 ber-passphrase atau .crt + .key) dari menu Configure/PKI',
         ]
     else:
         lines += [
-            'password_note      = Masukkan password akun saat connect (tidak dicetak plaintext di panduan ini; lihat .json jika perlu)',
+            'password_note      = Masukkan password akun saat connect (lihat Credentials Vault di Detail Account jika diperlukan)',
         ]
     lines += [
         '',
-        '[CRYPTO_FIPS]',
-        'ike_proposals      = aes256-sha256-modp2048, aes128-sha256-modp2048 (DH Group 14)',
-        'esp_proposals      = aes256-sha256, aes128-sha256',
+        '[CRYPTO_PRESETS]',
+        f'ike_proposals      = {crypto["manual_ike"]}',
+        f'esp_proposals      = {crypto["manual_esp"]}',
         '',
         '[ROUTING_AND_ACCESS]',
         f'traffic_mode       = {mode} ({"semua internet + subnet di bawah lewat VPN" if mode == "full" else "hanya subnet di bawah lewat VPN"})',

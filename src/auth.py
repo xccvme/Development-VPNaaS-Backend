@@ -1,4 +1,4 @@
-"""Token-based authentication and scoped RBAC for Customer Portal (CP) and CLI/UI.
+"""Token-based authentication, per-IP rate limiting, actor context, and scoped RBAC.
 
 Supports:
 - `X-API-Key: <token>` (100% backward compatible with existing UI & scripts)
@@ -8,16 +8,130 @@ The bootstrap key in `VPNAAS_API_KEY` always has role `admin`.
 Additional scoped tokens (`admin`, `operator`, `readonly`) are persisted in SQLite
 as SHA-256 hashes only; plaintext is returned once at creation.
 """
+import contextvars
 import datetime
 import hashlib
 import os
 import re
 import secrets
-from fastapi import Header, HTTPException
+import threading
+import time
+from fastapi import Header, HTTPException, Request
 
 ROLES = ('readonly', 'operator', 'admin')
 _ROLE_RANK = {'readonly': 1, 'operator': 2, 'admin': 3}
 _TOKEN_NAME = re.compile(r'[A-Za-z0-9 _.@:-]{1,64}')
+
+_CURRENT_ACTOR: contextvars.ContextVar = contextvars.ContextVar('vpnaas_actor', default=None)
+_RL_LOCK = threading.Lock()
+_AUTH_FAILS: dict = {}
+
+
+def current_actor() -> dict:
+    """Return the authenticated actor metadata for the current request context."""
+    val = _CURRENT_ACTOR.get()
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def set_actor(actor: dict):
+    """Explicitly set actor context (e.g., CLI/system actions)."""
+    return _CURRENT_ACTOR.set(dict(actor) if actor else None)
+
+
+def reset_rate_limit():
+    """Clear in-memory failed authentication buckets (primarily for test isolation)."""
+    with _RL_LOCK:
+        _AUTH_FAILS.clear()
+
+
+def _rate_limit_cfg() -> tuple:
+    try:
+        limit = int(os.environ.get('VPNAAS_AUTH_RATE_LIMIT', '10'))
+    except ValueError:
+        limit = 10
+    try:
+        window = int(os.environ.get('VPNAAS_AUTH_RATE_WINDOW', '60'))
+    except ValueError:
+        window = 60
+    return max(0, limit), max(1, window)
+
+
+def _client_ip(request: Request = None) -> str:
+    if request is None:
+        return ''
+    if request.client and request.client.host:
+        return str(request.client.host)
+    return ''
+
+
+def _audit_auth_event(action: str, ident=None, *, actor: str = '', role: str = '', source_ip: str = '', outcome: str = 'failure', detail=None):
+    try:
+        from store import audit, db, lock
+        with lock:
+            audit(
+                action,
+                'auth',
+                ident,
+                actor=actor or 'anonymous',
+                role=role or '',
+                source_ip=source_ip,
+                outcome=outcome,
+                detail=detail,
+            )
+            db.commit()
+    except Exception:
+        pass
+
+
+def _check_rate_limit(source_ip: str):
+    limit, window = _rate_limit_cfg()
+    if limit <= 0 or not source_ip:
+        return
+    now = time.monotonic()
+    cutoff = now - window
+    with _RL_LOCK:
+        stamps = [ts for ts in _AUTH_FAILS.get(source_ip, []) if ts > cutoff]
+        if stamps:
+            _AUTH_FAILS[source_ip] = stamps
+        else:
+            _AUTH_FAILS.pop(source_ip, None)
+        if len(stamps) >= limit:
+            retry_after = max(1, int(window - (now - stamps[0])) + 1)
+            _audit_auth_event(
+                'auth_rate_limited',
+                source_ip=source_ip,
+                outcome='blocked',
+                detail={'attempts': len(stamps), 'window_sec': window},
+            )
+            raise HTTPException(
+                429,
+                'Too many failed authentication attempts; retry later',
+                headers={'Retry-After': str(retry_after)},
+            )
+
+
+def _record_auth_fail(source_ip: str, reason: str, path: str = ''):
+    limit, window = _rate_limit_cfg()
+    if limit > 0 and source_ip:
+        now = time.monotonic()
+        cutoff = now - window
+        with _RL_LOCK:
+            stamps = [ts for ts in _AUTH_FAILS.get(source_ip, []) if ts > cutoff]
+            stamps.append(now)
+            _AUTH_FAILS[source_ip] = stamps
+    _audit_auth_event(
+        'auth_fail',
+        source_ip=source_ip,
+        outcome='failure',
+        detail={'reason': reason, 'path': path},
+    )
+
+
+def _clear_auth_fails(source_ip: str):
+    if not source_ip:
+        return
+    with _RL_LOCK:
+        _AUTH_FAILS.pop(source_ip, None)
 
 
 def init_tokens_table(conn):
@@ -97,11 +211,36 @@ def require_role(min_role: str):
     min_rank = _ROLE_RANK[min_role]
 
     def _dep(
+        request: Request,
         x_api_key: str = Header(default=''),
         authorization: str = Header(default=''),
     ):
-        principal = authenticate(_extract_token(x_api_key, authorization))
+        source_ip = _client_ip(request)
+        path = request.url.path if request is not None else ''
+        _check_rate_limit(source_ip)
+        try:
+            principal = authenticate(_extract_token(x_api_key, authorization))
+        except HTTPException as exc:
+            _record_auth_fail(source_ip, str(exc.detail), path=path)
+            raise
+        _clear_auth_fails(source_ip)
+        actor_ctx = {
+            'actor': principal['name'],
+            'role': principal['role'],
+            'token_id': principal['token_id'],
+            'source_ip': source_ip,
+        }
+        _CURRENT_ACTOR.set(actor_ctx)
         if _ROLE_RANK[principal['role']] < min_rank:
+            _audit_auth_event(
+                'auth_denied',
+                principal.get('token_id'),
+                actor=principal['name'],
+                role=principal['role'],
+                source_ip=source_ip,
+                outcome='denied',
+                detail={'required': min_role, 'path': path},
+            )
             raise HTTPException(403, f'Insufficient token role; requires {min_role}')
         return principal
 
@@ -168,7 +307,7 @@ def create_token(body: dict):
                 (name, digest, prefix, role, expires_at),
             )
             ident = cur.lastrowid
-            audit('create', 'tokens', ident)
+            audit('create', 'tokens', ident, detail={'name': name, 'role': role})
             db.commit()
         except sqlite3.IntegrityError:
             db.rollback()
@@ -194,10 +333,10 @@ def create_token(body: dict):
 def revoke_token(ident: int):
     from store import db, lock, audit
     with lock:
-        row = db.execute('SELECT id FROM tokens WHERE id = ?', (ident,)).fetchone()
+        row = db.execute('SELECT id, name FROM tokens WHERE id = ?', (ident,)).fetchone()
         if not row:
             raise HTTPException(404, 'Not found')
         db.execute('UPDATE tokens SET revoked = 1 WHERE id = ?', (ident,))
-        audit('revoke', 'tokens', ident)
+        audit('revoke', 'tokens', ident, detail={'name': row[1]})
         db.commit()
     return {'revoked': True, 'id': ident}

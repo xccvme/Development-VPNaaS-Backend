@@ -247,16 +247,25 @@ python3 /opt/vpnaas/backend/pool.py
 set -a
 . /etc/vpnaas/backend.env
 set +a
+# Allow eap-dynamic to honor client EAP-TLS NAK alongside EAP-MSCHAPv2 accounts.
+install -d -m 755 /etc/strongswan.d/charon
+cat > /etc/strongswan.d/charon/vpnaas-eap.conf <<'EAPCONF'
+eap-dynamic {
+    load = yes
+    prefer_user = yes
+    preferred = mschapv2, tls
+}
+EAPCONF
+chmod 644 /etc/strongswan.d/charon/vpnaas-eap.conf
 # Do not silently replace a partially missing PKI; require operator recovery.
 if [[ ! -e /var/lib/vpnaas/ca-key.pem && ! -e /etc/swanctl/x509ca/ca.pem && ! -e /etc/swanctl/private/server-key.pem && ! -e /etc/swanctl/x509/server.pem ]]; then
-    pki --gen --type rsa --size 3072 --outform pem > /var/lib/vpnaas/ca-key.pem
-    pki --self --ca --lifetime 3650 --in /var/lib/vpnaas/ca-key.pem --type rsa --dn 'CN=VPNaaS CA' --outform pem > /etc/swanctl/x509ca/ca.pem
-    pki --gen --type rsa --size 3072 --outform pem > /etc/swanctl/private/server-key.pem
-    pki --pub --in /etc/swanctl/private/server-key.pem --type rsa | pki --issue --lifetime 825 --cacert /etc/swanctl/x509ca/ca.pem --cakey /var/lib/vpnaas/ca-key.pem --dn "CN=$VPNAAS_PUBLIC_IP" --san "$VPNAAS_PUBLIC_IP" --flag serverAuth --outform pem > /etc/swanctl/x509/server.pem
+    /opt/vpnaas/backend/venv/bin/python -c "import sys; sys.path.insert(0,'/opt/vpnaas/backend'); import pki; pki.ensure_ca(); pki.rotate_server_cert()"
 else
     for f in /var/lib/vpnaas/ca-key.pem /etc/swanctl/x509ca/ca.pem /etc/swanctl/private/server-key.pem /etc/swanctl/x509/server.pem; do
         [[ -s $f ]] || { echo "Incomplete PKI: $f. Restore backup before rerun." >&2; exit 1; }
     done
+    # Ensure initial CRL exists for revocation=strict
+    /opt/vpnaas/backend/venv/bin/python -c "import sys; sys.path.insert(0,'/opt/vpnaas/backend'); import pki, store; pki.ensure_fresh_crl([c for c in store.rows('certs') if c.get('revoked')])" || true
 fi
 openssl verify -CAfile /etc/swanctl/x509ca/ca.pem -verify_ip "$VPNAAS_PUBLIC_IP" /etc/swanctl/x509/server.pem
 chmod 600 /var/lib/vpnaas/ca-key.pem /etc/swanctl/private/server-key.pem

@@ -30,28 +30,37 @@ def test_pki_lifecycle_certs_pkcs12_crl_and_pubkey_render(tmp_path, monkeypatch)
     ca_pem = c.get('/api/pki/ca/cert').text
     assert 'BEGIN CERTIFICATE' in ca_pem
 
-    # Issue user cert and site cert
+    # Issue distinct user certs (1-cert-to-1-owner enforced) and site cert (RSA-3072)
     ucert = c.post('/api/pki/certs', json={'name': 'alice-cert', 'san': 'alice@dcloud.id', 'target_type': 'user', 'validity_days': 180}).json()
+    ucert_tls = c.post('/api/pki/certs', json={'name': 'alice-tls-cert', 'san': 'alice-tls@dcloud.id', 'target_type': 'user', 'validity_days': 180}).json()
     scert = c.post('/api/pki/certs', json={'name': 'hq-cert', 'san': 'hq@dcloud.id', 'target_type': 'site', 'validity_days': 365}).json()
     assert 'private_key_pem' not in ucert and ucert['revoked'] is False
 
-    # Download PEM bundle & PKCS#12 bundle
+    # Download PEM bundle & PKCS#12 bundle (passphrase via header; empty passphrase rejected 422)
     pem_bundle = c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=pem")
     assert pem_bundle.status_code == 200 and 'no-store' in pem_bundle.headers['cache-control']
     assert 'BEGIN RSA PRIVATE KEY' in pem_bundle.json()['private_key_pem']
 
-    p12_resp = c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=p12&passphrase=test-pass")
+    assert c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=p12").status_code == 422
+    p12_resp = c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=p12", headers={**H, 'X-P12-Passphrase': 'test-pass-123'})
     assert p12_resp.status_code == 200 and p12_resp.headers['content-type'] == 'application/x-pkcs12'
-    key, cert, cas = pkcs12.load_key_and_certificates(p12_resp.content, b'test-pass')
+    key, cert, cas = pkcs12.load_key_and_certificates(p12_resp.content, b'test-pass-123')
     assert key is not None and cert is not None and len(cas) == 1
+    assert key.key_size == 3072
 
     # Bind certs to pubkey user, eap-tls user, and pubkey site
     u_pub = c.post('/api/users', json={
         'username': 'alice-pubkey', 'auth_method': 'pubkey', 'cert_id': ucert['id'],
         'allowed_cidrs': ['10.10.7.0/24'],
     }).json()
+    # Reusing ucert for a second user must be rejected with 409 (PKI-03)
+    assert c.post('/api/users', json={
+        'username': 'alice-dup', 'auth_method': 'eap-tls', 'cert_id': ucert['id'],
+        'allowed_cidrs': ['10.10.7.0/24'],
+    }).status_code == 409
+
     u_tls = c.post('/api/users', json={
-        'username': 'alice-eaptls', 'auth_method': 'eap-tls', 'cert_id': ucert['id'],
+        'username': 'alice-eaptls', 'auth_method': 'eap-tls', 'cert_id': ucert_tls['id'],
         'allowed_cidrs': ['10.10.7.0/24'],
     }).json()
     s_pub = c.post('/api/sites', json={
@@ -62,18 +71,23 @@ def test_pki_lifecycle_certs_pkcs12_crl_and_pubkey_render(tmp_path, monkeypatch)
         from store import rows
         rendered = vpn.render([], rows('users'), sites=rows('sites'), certs=rows('certs'))
         pub_block = rendered.split(f"user-{u_pub['id']} {{", 1)[1].split('\n}', 1)[0]
-        assert 'auth = pubkey' in pub_block and 'id = alice@dcloud.id' in pub_block and 'revocation = relaxed' in pub_block
+        assert 'auth = pubkey' in pub_block and 'id = alice@dcloud.id' in pub_block and 'revocation = strict' in pub_block
+        assert f"certs = peer-{ucert['id']}.pem" in pub_block
         tls_block = rendered.split(f"user-{u_tls['id']} {{", 1)[1].split('\n}', 1)[0]
-        assert 'auth = eap-tls' in tls_block and 'eap_id = alice-eaptls' in tls_block
+        assert 'auth = eap-tls' in tls_block and 'eap_id = alice-tls@dcloud.id' in tls_block and 'revocation = strict' in tls_block
+        assert f"certs = peer-{ucert_tls['id']}.pem" in tls_block
         site_block = rendered.split(f"site-n-{s_pub['id']} {{", 1)[1].split('\n}', 1)[0]
-        assert 'auth = pubkey' in site_block and 'id = hq@dcloud.id' in site_block
+        assert 'auth = pubkey' in site_block and 'id = hq@dcloud.id' in site_block and 'revocation = strict' in site_block
+        assert f"certs = peer-{scert['id']}.pem" in site_block
 
-        # Revoke cert -> generates valid X.509 CRL containing the revoked serial!
+        # Revoke cert -> generates valid X.509 CRL containing the revoked serial + blocks downloads (410)
         rev = c.post(f"/api/pki/certs/{ucert['id']}/revoke")
         assert rev.status_code == 200 and rev.json()['revoked'] is True and rev.json()['crl_entries'] >= 1
         crl_pem = c.get('/api/pki/crl').text
         crl_obj = x509.load_pem_x509_crl(crl_pem.encode('utf-8'))
         assert crl_obj.get_revoked_certificate_by_serial_number(int(ucert['serial'], 16)) is not None
+        assert c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=p12", headers={**H, 'X-P12-Passphrase': 'test-pass-123'}).status_code == 410
+        assert c.get(f"/api/pki/certs/{ucert['id']}/bundle?format=key").status_code == 410
 
         # Binding a revoked cert to a new user must be rejected with 422
         assert c.post('/api/users', json={
@@ -81,13 +95,16 @@ def test_pki_lifecycle_certs_pkcs12_crl_and_pubkey_render(tmp_path, monkeypatch)
             'allowed_cidrs': ['10.10.7.0/24'],
         }).status_code == 422
     finally:
-        c.delete(f"/api/users/{u_pub['id']}")
-        c.delete(f"/api/users/{u_tls['id']}")
-        c.delete(f"/api/sites/{s_pub['id']}")
+        if 'id' in u_pub:
+            c.delete(f"/api/users/{u_pub['id']}")
+        if 'id' in u_tls:
+            c.delete(f"/api/users/{u_tls['id']}")
+        if 'id' in s_pub:
+            c.delete(f"/api/sites/{s_pub['id']}")
 
 
 def test_pki_no_expiration_certificate(tmp_path, monkeypatch):
-    """Issuing a certificate with no_expiration=True uses RFC 5280 9999-12-31 sentinel and valid PKCS#12."""
+    """Explicit no_expiration=True stays supported (D4=A) while validity_days=0 is rejected with 422."""
     monkeypatch.setenv('VPNAAS_SWANCTL_DIR', str(tmp_path / 'swanctl'))
     monkeypatch.setenv('VPNAAS_CA_KEY', str(tmp_path / 'ca-key.pem'))
     c = client()
@@ -105,12 +122,17 @@ def test_pki_no_expiration_certificate(tmp_path, monkeypatch):
     assert data['days_remaining'] is None
     assert data['expired'] is False
 
-    # PKCS#12 & .crt bundle work cleanly with no-expiration cert
-    p12 = c.get(f"/api/pki/certs/{data['id']}/bundle?format=p12")
+    # PKCS#12 bundle requires a passphrase (>=8 chars) and succeeds cleanly via POST / header
+    assert c.get(f"/api/pki/certs/{data['id']}/bundle?format=p12").status_code == 422
+    p12 = c.post(
+        f"/api/pki/certs/{data['id']}/bundle",
+        json={'format': 'p12'},
+        headers={**H, 'X-P12-Passphrase': 'StrongPassphrase1'},
+    )
     assert p12.status_code == 200
-    key, leaf, cas = pkcs12.load_key_and_certificates(p12.content, None)
+    key, leaf, cas = pkcs12.load_key_and_certificates(p12.content, b'StrongPassphrase1')
     assert key is not None and leaf.not_valid_after_utc.year == 9999 and len(cas) == 1
 
-    # Also supports validity_days=0 as no_expiration shorthand
+    # validity_days=0 is explicitly rejected (must use explicit no_expiration: true)
     cert2 = c.post('/api/pki/certs', json={'name': 'perm-user-cert', 'target_type': 'user', 'validity_days': 0})
-    assert cert2.status_code == 200 and cert2.json()['no_expiration'] is True
+    assert cert2.status_code == 422

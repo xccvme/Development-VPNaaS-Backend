@@ -1,9 +1,9 @@
 """Spoke (site) configuration for VPN Hub connections.
 
 Only validated database fields are interpolated: subnets are normalized CIDRs,
-ids/names match store.safe(), PSK matches store.HUB_PSK (no quotes, $, `, \\ or
-spaces), so the values are safe inside double-quoted swanctl strings and
-single-quoted shell assignments.
+ids/names match store.safe(), PSK matches store.HUB_PSK (12-128 chars; no quotes,
+backslash, braces, semicolon, backtick, or spaces), so values are safe inside
+double-quoted swanctl strings and single-quoted shell assignments.
 """
 import re
 
@@ -183,7 +183,7 @@ table inet $TABLE {{
   chain forward {{
     type filter hook forward priority filter; policy accept;
     ip saddr $R ip daddr $L meta ipsec exists accept
-    ip saddr $L ip daddr $R accept
+    ip saddr $L ip daddr $R rt ipsec exists accept
   }}
   chain mss {{
     type filter hook forward priority mangle; policy accept;

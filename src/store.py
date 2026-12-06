@@ -6,7 +6,18 @@ lock=threading.RLock()
 db=sqlite3.connect(os.environ.get('VPNAAS_DB','/opt/vpnaas/data.sqlite3'),check_same_thread=False)
 db.execute('CREATE TABLE IF NOT EXISTS objects (kind TEXT,id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)')
 db.execute('CREATE INDEX IF NOT EXISTS idx_objects_kind ON objects(kind)')
-db.execute('CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, timestamp TEXT DEFAULT CURRENT_TIMESTAMP, action TEXT, resource TEXT, resource_id INTEGER)')
+db.execute('''CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY,
+    timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+    action TEXT,
+    resource TEXT,
+    resource_id INTEGER,
+    actor TEXT,
+    role TEXT,
+    source_ip TEXT,
+    outcome TEXT DEFAULT 'success',
+    detail TEXT
+)''')
 db.execute('''CREATE TABLE IF NOT EXISTS telemetry (
     kind TEXT NOT NULL,
     resource_id INTEGER NOT NULL,
@@ -17,8 +28,8 @@ db.execute('''CREATE TABLE IF NOT EXISTS telemetry (
 )''')
 init_tokens_table(db)
 
-SCHEMA_VERSION=4
-FIPS_PROFILE='FIPS 140-2/140-3 aligned (IPsec/IKEv2: AES-256/128, SHA-256/384/512, DH14+/ECP256+)'
+SCHEMA_VERSION=5
+FIPS_PROFILE='NIST-approved IKEv2/IPsec presets (AES-256/128 CBC/GCM, SHA-256/384/512, DH14+/ECP256+)'
 TRAFFIC_MODES=('split','full')
 AUTH_METHODS_USER=('eap-mschapv2','pubkey','eap-tls')
 AUTH_METHODS_SITE=('psk','pubkey')
@@ -36,7 +47,7 @@ DESC_RE=re.compile(r'^[A-Za-z0-9 _.@:()/,+-]{0,256}$')
 DEFAULT_IKE_PROPOSALS='aes256-sha256-modp2048,aes128-sha256-modp2048'
 DEFAULT_ESP_PROPOSALS='aes256-sha256,aes128-sha256'
 DEFAULT_IKE_LIFETIME=86400
-DEFAULT_ESP_LIFETIME=86400
+DEFAULT_ESP_LIFETIME=28800
 START_ACTIONS=('none','trap','start')
 ALLOWED_IKE_TOKENS={
     'aes256-sha256-modp2048',
@@ -44,9 +55,11 @@ ALLOWED_IKE_TOKENS={
     'aes256-sha384-modp3072',
     'aes256-sha512-modp4096',
     'aes256-sha256-ecp256',
+    'aes128-sha256-ecp256',
     'aes256-sha384-ecp384',
     'aes256gcm16-prfsha384-ecp384',
     'aes256gcm16-prfsha256-modp2048',
+    'aes256gcm16-prfsha256-modp3072',
     'aes128gcm16-prfsha256-ecp256',
 }
 ALLOWED_ESP_TOKENS={
@@ -54,13 +67,107 @@ ALLOWED_ESP_TOKENS={
     'aes128-sha256',
     'aes256-sha384',
     'aes256-sha256-modp2048',
+    'aes256-sha256-modp3072',
     'aes256-sha384-modp3072',
+    'aes256-sha384-ecp384',
     'aes256-sha256-ecp256',
+    'aes128-sha256-ecp256',
     'aes256gcm16',
     'aes256gcm16-ecp384',
     'aes256gcm16-modp2048',
+    'aes256gcm16-modp3072',
     'aes128gcm16',
+    'aes128gcm16-ecp256',
 }
+_PFS_SUFFIXES=('-modp2048','-modp3072','-modp4096','-ecp256','-ecp384')
+_COMMON_WEAK_PASSWORDS={
+    '12345678','123456789','1234567890','00000000','11111111','aaaaaaaa',
+    'password','password1','password123','passw0rd','p@ssw0rd','admin123',
+    'admin1234','qwerty123','qwertyui','letmein1','welcome1','changeme',
+    'vpnaas123','vpnaas1234','iloveyou','abc12345','test1234','1q2w3e4r',
+}
+_RESERVED_NETS=(
+    ipaddress.IPv4Network('0.0.0.0/8'),
+    ipaddress.IPv4Network('127.0.0.0/8'),
+    ipaddress.IPv4Network('169.254.0.0/16'),
+    ipaddress.IPv4Network('224.0.0.0/4'),
+    ipaddress.IPv4Network('240.0.0.0/4'),
+)
+
+
+def fips_mode()->bool:
+    return os.environ.get('VPNAAS_FIPS_MODE')=='1'
+
+
+def crypto_profile()->str:
+    raw=os.environ.get('VPNAAS_CRYPTO_PROFILE','').strip().lower()
+    if raw in ('compat','fips','cnsa'):
+        return raw
+    return 'fips' if fips_mode() else 'compat'
+
+
+def esp_has_pfs(token:str)->bool:
+    t=(token or '').strip().lower()
+    return any(t.endswith(s) for s in _PFS_SUFFIXES)
+
+
+def default_site_ike_proposals()->str:
+    prof=crypto_profile()
+    if prof=='cnsa':
+        return 'aes256gcm16-prfsha384-ecp384'
+    if prof=='fips':
+        return 'aes256gcm16-prfsha384-ecp384,aes256-sha384-modp3072'
+    return DEFAULT_IKE_PROPOSALS
+
+
+def default_site_esp_proposals()->str:
+    prof=crypto_profile()
+    if prof=='cnsa':
+        return 'aes256gcm16-ecp384'
+    if prof=='fips':
+        return 'aes256gcm16-ecp384,aes256-sha384-modp3072'
+    return DEFAULT_ESP_PROPOSALS
+
+
+def c2s_ike_proposals()->str:
+    prof=crypto_profile()
+    if prof=='cnsa':
+        return 'aes256gcm16-prfsha384-ecp384,aes256-sha384-ecp384'
+    if prof=='fips':
+        return 'aes256gcm16-prfsha384-ecp384,aes256-sha384-ecp384,aes256gcm16-prfsha256-modp3072,aes256-sha384-modp3072,aes256-sha256-modp2048'
+    return 'aes256-sha256-modp2048,aes128-sha256-modp2048,aes256gcm16-prfsha384-ecp384,aes256-sha384-ecp384,aes256gcm16-prfsha256-modp3072,aes128-sha256-ecp256'
+
+
+def c2s_esp_proposals()->str:
+    prof=crypto_profile()
+    if prof=='cnsa':
+        return 'aes256gcm16-ecp384,aes256-sha384-ecp384'
+    if prof=='fips':
+        return 'aes256gcm16-ecp384,aes256-sha384-ecp384,aes256-sha384-modp3072,aes256-sha256-modp2048'
+    return 'aes256-sha256,aes128-sha256,aes256gcm16-ecp384,aes256-sha384-ecp384,aes256-sha384-modp3072,aes256-sha256-modp2048,aes256gcm16,aes256-sha384,aes128-sha256-ecp256'
+
+
+def _gateway_host_ips()->set:
+    ips=set()
+    for k,default in (('VPNAAS_PUBLIC_IP','203.0.113.10'),('VPNAAS_BIND_IP',''),('VPNAAS_LAN_IP','10.10.7.14')):
+        val=(os.environ.get(k,default) or '').strip()
+        if not val:
+            continue
+        try:
+            ips.add(str(ipaddress.IPv4Address(val)))
+        except ValueError:
+            pass
+    return ips
+
+
+def _check_forbidden_net(net:ipaddress.IPv4Network,label:str,min_prefix:int=2):
+    if net.prefixlen==0:
+        raise HTTPException(422,f'{label} tidak boleh 0.0.0.0/0')
+    if net.prefixlen<min_prefix:
+        raise HTTPException(422,f'{label} prefix /{net.prefixlen} terlalu luas (minimal /{min_prefix})')
+    for r in _RESERVED_NETS:
+        if net.overlaps(r):
+            raise HTTPException(422,f'{label} tidak boleh overlap jaringan tercadang ({r})')
 
 
 def discover_private_nic_cidrs():
@@ -97,6 +204,23 @@ def default_lan_cidrs():
     found=discover_private_nic_cidrs()
     if not found:raise HTTPException(422,'allowed_cidrs wajib: belum ada LAN privat terdeteksi di server')
     return found
+
+
+def gateway_lan_nets():
+    """Gateway direct VPC/LAN networks (excluding placeholder and local static routes)."""
+    out=[]
+    seen=set()
+    try:
+        for c in default_lan_cidrs():
+            if c and c!=LAN_PLACEHOLDER and c not in seen:
+                seen.add(c);out.append(ipaddress.IPv4Network(c))
+    except HTTPException:
+        pass
+    if os.environ.get('VPNAAS_ROUTE_AUTO')=='1':
+        for c in discover_private_nic_cidrs():
+            if c and c!=LAN_PLACEHOLDER and c not in seen:
+                seen.add(c);out.append(ipaddress.IPv4Network(c))
+    return out
 
 
 def vpc_cidrs(routes=None):
@@ -177,8 +301,34 @@ def delete_telemetry(kind,resource_id):
     db.execute('DELETE FROM telemetry WHERE kind=? AND resource_id=?',(kind,resource_id))
 
 
+def ensure_audit_columns(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS audit (
+        id INTEGER PRIMARY KEY,
+        timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+        action TEXT,
+        resource TEXT,
+        resource_id INTEGER,
+        actor TEXT,
+        role TEXT,
+        source_ip TEXT,
+        outcome TEXT DEFAULT 'success',
+        detail TEXT
+    )''')
+    cols={r[1] for r in conn.execute('PRAGMA table_info(audit)').fetchall()}
+    additions=(
+        ('actor','TEXT'),
+        ('role','TEXT'),
+        ('source_ip','TEXT'),
+        ('outcome',"TEXT DEFAULT 'success'"),
+        ('detail','TEXT'),
+    )
+    for col,coldef in additions:
+        if col not in cols:
+            conn.execute(f'ALTER TABLE audit ADD COLUMN {col} {coldef}')
+
+
 def migrate(conn):
-    """v1: traffic_mode. v2: max_sessions. v3: auth_method/groups/allowed_sites. v4: allow_vpc/allow_all_sites + telemetry."""
+    """v1: traffic_mode. v2: max_sessions. v3: auth_method/groups/allowed_sites. v4: allow_vpc/allow_all_sites + telemetry. v5: expanded audit columns."""
     conn.execute('''CREATE TABLE IF NOT EXISTS telemetry (
         kind TEXT NOT NULL,
         resource_id INTEGER NOT NULL,
@@ -187,6 +337,7 @@ def migrate(conn):
         last_remote_host TEXT,
         PRIMARY KEY (kind, resource_id)
     )''')
+    ensure_audit_columns(conn)
     if conn.execute('PRAGMA user_version').fetchone()[0]>=SCHEMA_VERSION:return
     for ident,body in conn.execute("SELECT id,body FROM objects WHERE kind='users'").fetchall():
         data=json.loads(body)
@@ -258,8 +409,20 @@ def public(row):
     return result
 
 
-def audit(action,kind,ident):
-    db.execute('INSERT INTO audit(action,resource,resource_id) VALUES(?,?,?)',(action,kind,ident))
+def audit(action,kind,ident,*,actor=None,role=None,source_ip=None,outcome='success',detail=None):
+    from auth import current_actor
+    ctx=current_actor()
+    eff_actor=actor if actor is not None else ctx.get('actor','system')
+    eff_role=role if role is not None else ctx.get('role','')
+    eff_ip=source_ip if source_ip is not None else ctx.get('source_ip','')
+    detail_str=None
+    if detail is not None:
+        detail_str=detail if isinstance(detail,str) else json.dumps(detail,separators=(',',':'))
+        detail_str=detail_str[:1024]
+    db.execute(
+        'INSERT INTO audit(action,resource,resource_id,actor,role,source_ip,outcome,detail) VALUES(?,?,?,?,?,?,?,?)',
+        (action,kind,ident,eff_actor,eff_role,eff_ip,outcome,detail_str),
+    )
 
 
 def safe(value):
@@ -299,6 +462,8 @@ def ts_split(value):
 
 def check_selectors(local,remote):
     nets=lambda xs:[ipaddress.IPv4Network(x) for x in xs]
+    for n in nets(local+remote):
+        _check_forbidden_net(n,'local_ts/remote_ts',min_prefix=2)
     if any(a.overlaps(b) for a in nets(local) for b in nets(remote)):
         raise HTTPException(422,'local_ts dan remote_ts tidak boleh overlap')
     from pool import network as pool_network
@@ -308,8 +473,10 @@ def check_selectors(local,remote):
         raise HTTPException(422,'local_ts/remote_ts tidak boleh overlap dengan pool VIP C2S')
 
 
-def credential(value):
+def credential(value,check_weak=True):
     if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_@.!+,:/=-]{8,128}',value):raise ValueError()
+    if check_weak and value.strip().lower() in _COMMON_WEAK_PASSWORDS:
+        raise HTTPException(422,'Password terlalu umum/lemah; gunakan kombinasi yang lebih kuat')
     return value
 
 
@@ -339,11 +506,13 @@ def parse_ports(value):
     return ','.join(items)
 
 
-def _validate_proposals(value,allowed,label):
+def _validate_proposals(value,allowed,label,require_pfs=False):
     if not isinstance(value,str):raise HTTPException(422,f'{label} tidak valid')
     parts=[x.strip().lower() for x in value.split(',') if x.strip()]
     if not 1<=len(parts)<=4 or any(p not in allowed for p in parts):
         raise HTTPException(422,f'{label} hanya menerima preset kriptografi kuat yang diizinkan')
+    if require_pfs and any(not esp_has_pfs(p) for p in parts):
+        raise HTTPException(422,f'{label} wajib menyertakan DH group (PFS) saat VPNAAS_FIPS_MODE=1')
     dedup=[]
     for p in parts:
         if p not in dedup:dedup.append(p)
@@ -362,7 +531,33 @@ def _check_id_list(value,kind,label,max_items=32):
     return out
 
 
-def _check_cert(cert_id,target_type,allow_revoked=False):
+def check_cert_san_unique(san:str,exclude_cert_id=None):
+    """Ensure active certificate SANs are globally unique (case-insensitive) and never collide with gateway IPs/server SANs."""
+    import pki
+    norm_san=pki.validate_san(san)
+    cf=norm_san.casefold()
+    gw_ips={ip.casefold() for ip in _gateway_host_ips()}
+    if cf in gw_ips:
+        raise HTTPException(422,'SAN sertifikat tidak boleh sama dengan IP gateway server')
+    try:
+        srv=pki.server_info()
+        if srv.get('present'):
+            srv_sans={str(x).casefold() for x in (srv.get('san_ips') or [])+(srv.get('san_dns') or [])+(srv.get('san_emails') or [])}
+            if cf in srv_sans:
+                raise HTTPException(422,'SAN sertifikat tidak boleh sama dengan SAN sertifikat server')
+    except Exception:
+        pass
+    for c in rows('certs'):
+        if exclude_cert_id is not None and c['id']==exclude_cert_id:
+            continue
+        if c.get('revoked'):
+            continue
+        if (c.get('san') or '').casefold()==cf:
+            raise HTTPException(409,f"SAN '{norm_san}' sudah dipakai oleh sertifikat aktif lain")
+    return norm_san
+
+
+def _check_cert(cert_id,target_type,allow_revoked=False,owner_kind=None,owner_id=None):
     if type(cert_id) is not int:
         raise HTTPException(422,'cert_id harus berupa integer')
     try:
@@ -373,7 +568,42 @@ def _check_cert(cert_id,target_type,allow_revoked=False):
         raise HTTPException(422,'Sertifikat sudah dicabut (revoked)')
     if cert.get('target_type')!=target_type:
         raise HTTPException(422,f'Sertifikat harus bertipe {target_type}')
+    # Enforce strict 1-cert-to-1-owner binding (prevents credential reuse & impersonation).
+    for kind_check in ('users','sites'):
+        for row in rows(kind_check):
+            if owner_kind==kind_check and owner_id is not None and row['id']==owner_id:
+                continue
+            if row.get('cert_id')==cert_id:
+                raise HTTPException(409,'Sertifikat sudah dipakai oleh akun atau site lain')
     return cert_id
+
+
+def _validate_c2s_allowed_cidrs(raw_cidrs,label='allowed_cidrs'):
+    if not isinstance(raw_cidrs,list) or len(raw_cidrs)>16:
+        raise HTTPException(422,f'{label} harus array 0..16 CIDR IPv4')
+    from pool import network as pool_network
+    try:pool=pool_network()
+    except Exception:pool=None
+    pub_ip_net=None
+    try:
+        pub_ip_net=ipaddress.IPv4Network(os.environ.get('VPNAAS_PUBLIC_IP','203.0.113.10')+'/32')
+    except ValueError:
+        pass
+    cidrs=[]
+    for item in raw_cidrs:
+        try:
+            net_str=cidr(item)
+            net=ipaddress.IPv4Network(net_str)
+        except Exception:
+            raise HTTPException(422,f'CIDR tidak valid di {label}')
+        _check_forbidden_net(net,label,min_prefix=8)
+        if pool and net.overlaps(pool):
+            raise HTTPException(422,f'{label} tidak boleh overlap dengan pool VIP C2S')
+        if pub_ip_net and net.overlaps(pub_ip_net):
+            raise HTTPException(422,f'{label} tidak boleh memuat IP publik gateway')
+        if net_str not in cidrs:
+            cidrs.append(net_str)
+    return cidrs
 
 
 def site_effective_subnets(site,routes=None):
@@ -392,8 +622,22 @@ def site_effective_subnets(site,routes=None):
     return out
 
 
-def effective_user_cidrs(user,groups=None,sites=None,routes=None):
-    """Ordered deduplicated CIDRs accessible by a C2S user (VPC + own CIDRs + groups + allowed/all sites + site static routes)."""
+def effective_user_policy(user,groups=None):
+    """Return effective (traffic_mode, max_sessions) combining user settings with enabled member groups."""
+    groups=rows('groups') if groups is None else groups
+    gmap={g['id']:g for g in groups if g.get('enabled',True)}
+    active_groups=[gmap[gid] for gid in user.get('groups',[]) if gid in gmap]
+    mode='full' if user.get('traffic_mode','split')=='full' or any(g.get('traffic_mode')=='full' for g in active_groups) else 'split'
+    limits=[int(user.get('max_sessions',DEFAULT_MAX_SESSIONS))]
+    for g in active_groups:
+        gm=g.get('max_sessions')
+        if isinstance(gm,int) and 1<=gm<=MAX_SESSIONS:
+            limits.append(gm)
+    return mode,min(limits)
+
+
+def effective_user_cidrs(user,groups=None,sites=None,routes=None,policies=None):
+    """Ordered deduplicated CIDRs accessible by a C2S user (VPC + own CIDRs + groups + allowed/all sites + site static routes + explicit allow policies)."""
     groups=rows('groups') if groups is None else groups
     sites=rows('sites') if sites is None else sites
     routes=rows('routes') if routes is None else routes
@@ -412,13 +656,33 @@ def effective_user_cidrs(user,groups=None,sites=None,routes=None):
         for s in sites:
             if s.get('enabled',True) and s['id'] not in site_ids:
                 site_ids.append(s['id'])
+    user_active_gids=set()
     for gid in user.get('groups',[]):
         g=gmap.get(gid)
         if not g:continue
+        user_active_gids.add(gid)
         for c in g.get('allowed_cidrs',[]):
             add(c)
         for sid in g.get('allowed_sites',[]):
             if sid not in site_ids:site_ids.append(sid)
+    # Expand TS for explicit enabled ALLOW policies scoped to this user or one of its enabled groups.
+    if policies:
+        uid=user.get('id')
+        for p in policies:
+            if not p.get('enabled',True) or p.get('action','allow')!='allow':
+                continue
+            st=p.get('source_type','cidr')
+            if not ((st=='user' and uid is not None and p.get('source_ref')==uid) or (st=='group' and p.get('source_ref') in user_active_gids)):
+                continue
+            dt=p.get('destination_type','cidr')
+            if dt=='cidr' and p.get('destination_cidr'):
+                add(p['destination_cidr'])
+            elif dt=='site' and p.get('destination_ref') in smap:
+                if p['destination_ref'] not in site_ids:
+                    site_ids.append(p['destination_ref'])
+            elif dt=='vpc':
+                for c in vpc_cidrs(routes):
+                    add(c)
     for sid in site_ids:
         s=smap.get(sid)
         if not s:continue
@@ -427,17 +691,29 @@ def effective_user_cidrs(user,groups=None,sites=None,routes=None):
     return out
 
 
-def effective_user_site_ids(user,groups=None,sites=None):
-    """Set of Multi-Site IDs granted to a user directly, via allow_all_sites, or via enabled groups."""
+def effective_user_site_ids(user,groups=None,sites=None,policies=None):
+    """Set of Multi-Site IDs granted to a user directly, via allow_all_sites, via enabled groups, or via explicit allow policies."""
     groups=rows('groups') if groups is None else groups
     gmap={g['id']:g for g in groups if g.get('enabled',True)}
     sids=set(user.get('allowed_sites',[]))
     if user.get('allow_all_sites'):
         sites=rows('sites') if sites is None else sites
         sids.update(s['id'] for s in sites if s.get('enabled',True))
+    active_gids=set()
     for gid in user.get('groups',[]):
         g=gmap.get(gid)
-        if g:sids.update(g.get('allowed_sites',[]))
+        if g:
+            active_gids.add(gid)
+            sids.update(g.get('allowed_sites',[]))
+    if policies:
+        uid=user.get('id')
+        for p in policies:
+            if not p.get('enabled',True) or p.get('action','allow')!='allow':
+                continue
+            st=p.get('source_type','cidr')
+            if p.get('destination_type')=='site' and p.get('destination_ref') is not None:
+                if (st=='user' and uid is not None and p.get('source_ref')==uid) or (st=='group' and p.get('source_ref') in active_gids):
+                    sids.add(p['destination_ref'])
     return sids
 
 
@@ -486,17 +762,39 @@ def site_address(value):
 
 
 def _all_taken_ike_ids(exclude_kind=None,exclude_id=None):
+    """Return casefolded set of all IKE/remote IDs across connections and sites."""
     taken=set()
     for r in rows('connections'):
         if exclude_kind=='connections' and r['id']==exclude_id:continue
-        if r.get('remote_id'):taken.add(r['remote_id'])
+        if r.get('remote_id'):taken.add(str(r['remote_id']).casefold())
         for side in SITES:
             sid=(r.get(side) or {}).get('id')
-            if sid:taken.add(sid)
+            if sid:taken.add(str(sid).casefold())
     for r in rows('sites'):
         if exclude_kind=='sites' and r['id']==exclude_id:continue
-        if r.get('ike_id'):taken.add(r['ike_id'])
+        if r.get('ike_id'):taken.add(str(r['ike_id']).casefold())
     return taken
+
+
+def _legacy_connection_remote_nets(exclude_conn_id=None):
+    """Return list of (name, [IPv4Network]) for existing legacy direct/hub connections."""
+    out=[]
+    for c in rows('connections'):
+        if exclude_conn_id is not None and c['id']==exclude_conn_id:
+            continue
+        nets=[]
+        if c.get('topology')=='hub':
+            for side in SITES:
+                for x in ts_split((c.get(side) or {}).get('subnets','')):
+                    try:nets.append(ipaddress.IPv4Network(x))
+                    except ValueError:pass
+        else:
+            for x in ts_split(c.get('remote_ts','')):
+                try:nets.append(ipaddress.IPv4Network(x))
+                except ValueError:pass
+        if nets:
+            out.append((c.get('name',f"conn-{c['id']}"),nets))
+    return out
 
 
 def validate_hub(body,old):
@@ -510,6 +808,7 @@ def validate_hub(body,old):
     if type(data['enabled']) is not bool:raise HTTPException(422,'enabled harus boolean')
     try:data['name']=safe(data.get('name'))
     except ValueError:raise HTTPException(422,'name wajib: 1-128 karakter A-Z a-z 0-9 _ @ . : -')
+    gw_ips=_gateway_host_ips()
     subnets={}
     for side,letter in zip(SITES,'ab'):
         site=dict(old.get(side) or {})
@@ -519,31 +818,43 @@ def validate_hub(body,old):
         if not isinstance(site['name'],str) or not SITE_NAME.fullmatch(site['name']):raise HTTPException(422,f'{label}.name tidak valid')
         try:site['address']=site_address(site.get('address'))
         except ValueError:raise HTTPException(422,f'{label}.address harus IPv4, hostname, atau %any')
+        if site['address']!='%any' and site['address'] in gw_ips:
+            raise HTTPException(422,f'{label}.address tidak boleh sama dengan IP gateway sendiri')
         if not site.get('id'):site['id']=f"{slug(data['name'])}-{letter}@vpnaas"
         try:site['id']=safe(site['id'])
         except ValueError:raise HTTPException(422,f'{label}.id tidak valid (A-Z a-z 0-9 _ @ . : -)')
         if 'psk' not in site:site['psk']=secrets.token_urlsafe(24)
-        if not isinstance(site['psk'],str) or not HUB_PSK.fullmatch(site['psk']):raise HTTPException(422,f'{label}.psk minimal 16 karakter aman')
+        if not isinstance(site['psk'],str) or not HUB_PSK.fullmatch(site['psk']):raise HTTPException(422,f'{label}.psk minimal 12 karakter aman')
         site.setdefault('nat',True)
         if type(site['nat']) is not bool:raise HTTPException(422,f'{label}.nat harus boolean')
         if 'subnets' not in site:raise HTTPException(422,f'{label}.subnets wajib')
         try:nets=ts_list(site['subnets'])
         except (ValueError,TypeError):raise HTTPException(422,f'{label}.subnets: 1-{MAX_TS} CIDR IPv4 dipisah koma, tanpa /0')
+        for n in nets:
+            _check_forbidden_net(ipaddress.IPv4Network(n),f'{label}.subnets',min_prefix=2)
         site['subnets']=','.join(nets);subnets[side]=nets
         data[side]=site
     nets=lambda xs:[ipaddress.IPv4Network(x) for x in xs]
+    all_hub_nets=nets(subnets['site_a']+subnets['site_b'])
     if any(a.overlaps(b) for a in nets(subnets['site_a']) for b in nets(subnets['site_b'])):
         raise HTTPException(422,'subnets site_a dan site_b tidak boleh overlap')
     from pool import network as pool_network
     try:pool=pool_network()
     except Exception:pool=None
-    if pool and any(n.overlaps(pool) for n in nets(subnets['site_a']+subnets['site_b'])):
+    if pool and any(n.overlaps(pool) for n in all_hub_nets):
         raise HTTPException(422,'subnets tidak boleh overlap dengan pool VIP C2S')
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('connections')):raise HTTPException(409,'Name already exists')
-    ida,idb=data['site_a']['id'],data['site_b']['id']
+    all_routes=rows('routes')
+    for s in rows('sites'):
+        snets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(s,all_routes)]
+        if any(a.overlaps(b) for a in all_hub_nets for b in snets):
+            raise HTTPException(422,f"subnets overlap dengan site '{s['name']}'")
+    if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in rows('connections')):
+        raise HTTPException(409,'Name already exists')
+    ida,idb=data['site_a']['id'].casefold(),data['site_b']['id'].casefold()
     taken=_all_taken_ike_ids('connections',old.get('id'))
-    if ida==idb or {ida,idb}&taken or os.environ.get('VPNAAS_PUBLIC_IP','203.0.113.10') in (ida,idb):
-        raise HTTPException(422,'ID site harus unik di semua koneksi (dan berbeda dari ID hub)')
+    gw_cf={ip.casefold() for ip in gw_ips}
+    if ida==idb or {ida,idb}&taken or {ida,idb}&gw_cf:
+        raise HTTPException(422,'ID site harus unik (case-insensitive) di semua koneksi dan berbeda dari ID hub')
     return data
 
 
@@ -558,6 +869,9 @@ def validate_site(body,old,inline_cert_pending=False):
     except ValueError:raise HTTPException(422,'name wajib: 1-128 karakter A-Z a-z 0-9 _ @ . : -')
     try:data['address']=site_address(data.get('address'))
     except ValueError:raise HTTPException(422,'address harus IPv4, hostname, atau %any')
+    gw_ips=_gateway_host_ips()
+    if data['address']!='%any' and data['address'] in gw_ips:
+        raise HTTPException(422,'address tidak boleh sama dengan IP gateway sendiri')
     if not data.get('ike_id'):data['ike_id']=f"{slug(data['name'])}@vpnaas"
     try:data['ike_id']=safe(data['ike_id'])
     except ValueError:raise HTTPException(422,'ike_id tidak valid (A-Z a-z 0-9 _ @ . : -)')
@@ -574,11 +888,14 @@ def validate_site(body,old,inline_cert_pending=False):
             if 'cert_id' not in data or data['cert_id'] is None:
                 raise HTTPException(422,'cert_id wajib untuk auth_method pubkey')
             allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
-            data['cert_id']=_check_cert(data['cert_id'],'site',allow_revoked=allow_rev)
+            data['cert_id']=_check_cert(data['cert_id'],'site',allow_revoked=allow_rev,owner_kind='sites',owner_id=old.get('id'))
         data.pop('psk',None)
     if 'subnets' not in data:raise HTTPException(422,'subnets wajib')
     try:nets=ts_list(data['subnets'],max_items=MAX_SITE_TS,allow_list=True)
     except (ValueError,TypeError):raise HTTPException(422,f'subnets: 1-{MAX_SITE_TS} CIDR IPv4, tanpa /0')
+    my_nets=[ipaddress.IPv4Network(x) for x in nets]
+    for n in my_nets:
+        _check_forbidden_net(n,'subnets',min_prefix=2)
     data['subnets']=','.join(nets)
     raw_local_ts=data.get('local_ts')
     if raw_local_ts in (None,'',[]):
@@ -608,38 +925,66 @@ def validate_site(body,old,inline_cert_pending=False):
         raise HTTPException(422,'dpd_delay harus integer 10..300 detik')
     data.setdefault('ike_lifetime',DEFAULT_IKE_LIFETIME)
     if type(data['ike_lifetime']) is not int or not 1800<=data['ike_lifetime']<=86400:
-        raise HTTPException(422,'ike_lifetime harus integer 1800..86400 detik (FIPS max 24 jam)')
+        raise HTTPException(422,'ike_lifetime harus integer 1800..86400 detik (maks 24 jam)')
     data.setdefault('esp_lifetime',DEFAULT_ESP_LIFETIME)
     if type(data['esp_lifetime']) is not int or not 900<=data['esp_lifetime']<=86400:
-        raise HTTPException(422,'esp_lifetime harus integer 900..86400 detik (FIPS max 24 jam)')
-    data['ike_proposals']=_validate_proposals(data.get('ike_proposals',DEFAULT_IKE_PROPOSALS),ALLOWED_IKE_TOKENS,'ike_proposals')
-    data['esp_proposals']=_validate_proposals(data.get('esp_proposals',DEFAULT_ESP_PROPOSALS),ALLOWED_ESP_TOKENS,'esp_proposals')
+        raise HTTPException(422,'esp_lifetime harus integer 900..86400 detik (maks 24 jam)')
+    data['ike_proposals']=_validate_proposals(data.get('ike_proposals',default_site_ike_proposals()),ALLOWED_IKE_TOKENS,'ike_proposals')
+    data['esp_proposals']=_validate_proposals(data.get('esp_proposals',default_site_esp_proposals()),ALLOWED_ESP_TOKENS,'esp_proposals',require_pfs=fips_mode())
     desc=data.get('description','')
     if not isinstance(desc,str) or not DESC_RE.fullmatch(desc):
         raise HTTPException(422,'description tidak valid')
     data['description']=desc
 
-    my_nets=[ipaddress.IPv4Network(x) for x in nets]
-    if local_nets:
-        my_local_nets=[ipaddress.IPv4Network(x) for x in local_nets]
-        if any(a.overlaps(b) for a in my_local_nets for b in my_nets):
-            raise HTTPException(422,'local_ts tidak boleh overlap dengan subnets remote site')
     from pool import network as pool_network
     try:pool=pool_network()
     except Exception:pool=None
     if pool and any(n.overlaps(pool) for n in my_nets):
         raise HTTPException(422,'subnets tidak boleh overlap dengan pool VIP C2S')
+
+    # Global address-plan checks: site subnets must not collide with gateway VPC/LAN, local routes, other sites, or legacy connections.
+    for ln in gateway_lan_nets():
+        if any(n.overlaps(ln) for n in my_nets):
+            raise HTTPException(422,f'subnets tidak boleh overlap dengan VPC/LAN gateway ({ln})')
     all_routes=rows('routes')
-    for other in rows('sites'):
+    for r in all_routes:
+        if r.get('site_id') is None and r.get('destination_cidr'):
+            rn=ipaddress.IPv4Network(r['destination_cidr'])
+            if any(n.overlaps(rn) for n in my_nets):
+                raise HTTPException(422,f"subnets overlap dengan static route lokal '{r['name']}' ({rn})")
+    all_sites=rows('sites')
+    for other in all_sites:
         if other['id']==old.get('id'):continue
         other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,all_routes)]
         if any(a.overlaps(b) for a in my_nets for b in other_nets):
             raise HTTPException(422,f"subnets overlap dengan site '{other['name']}'")
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('sites')):
+    for cname,cnets in _legacy_connection_remote_nets():
+        if any(a.overlaps(b) for a in my_nets for b in cnets):
+            raise HTTPException(422,f"subnets overlap dengan koneksi S2S '{cname}'")
+
+    # Guard local_ts Proxy ID override: allow valid VPC/NAT Proxy IDs while blocking cross-site isolation bypass & C2S pool collision.
+    if local_nets:
+        my_local_nets=[ipaddress.IPv4Network(x) for x in local_nets]
+        for ln in my_local_nets:
+            _check_forbidden_net(ln,'local_ts',min_prefix=2)
+        if any(a.overlaps(b) for a in my_local_nets for b in my_nets):
+            raise HTTPException(422,'local_ts tidak boleh overlap dengan subnets remote site')
+        if pool and any(ln.overlaps(pool) for ln in my_local_nets):
+            raise HTTPException(422,'local_ts tidak boleh overlap dengan pool VIP C2S')
+        peered_set=set(peer_sites)
+        for other in all_sites:
+            if other['id']==old.get('id') or other['id'] in peered_set:
+                continue
+            other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,all_routes)]
+            if any(ln.overlaps(on) for ln in my_local_nets for on in other_nets):
+                raise HTTPException(422,f"local_ts tidak boleh overlap dengan subnet site lain yang tidak di-peer ('{other['name']}')")
+
+    if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in all_sites):
         raise HTTPException(409,'Name already exists')
     taken=_all_taken_ike_ids('sites',old.get('id'))
-    if data['ike_id'] in taken or data['ike_id']==os.environ.get('VPNAAS_PUBLIC_IP','203.0.113.10'):
-        raise HTTPException(422,'ike_id harus unik di semua site/koneksi dan berbeda dari ID hub')
+    gw_cf={ip.casefold() for ip in gw_ips}
+    if data['ike_id'].casefold() in taken or data['ike_id'].casefold() in gw_cf:
+        raise HTTPException(422,'ike_id harus unik (case-insensitive) di semua site/koneksi dan berbeda dari ID hub')
     return data
 
 
@@ -656,25 +1001,21 @@ def validate_group(body,old):
     if not isinstance(desc,str) or not DESC_RE.fullmatch(desc):
         raise HTTPException(422,'description tidak valid')
     data['description']=desc
-    raw_cidrs=data.get('allowed_cidrs',[])
-    if not isinstance(raw_cidrs,list) or len(raw_cidrs)>16:
-        raise HTTPException(422,'allowed_cidrs harus array 0..16 CIDR IPv4')
-    cidrs=[]
-    for item in raw_cidrs:
-        try:net=cidr(item)
-        except Exception:raise HTTPException(422,'CIDR tidak valid di allowed_cidrs')
-        if net.endswith('/0'):raise HTTPException(422,'allowed_cidrs tidak boleh berisi 0.0.0.0/0')
-        if net not in cidrs:cidrs.append(net)
-    data['allowed_cidrs']=cidrs
+    data['allowed_cidrs']=_validate_c2s_allowed_cidrs(data.get('allowed_cidrs',[]),label='allowed_cidrs')
     data['allowed_sites']=_check_id_list(data.get('allowed_sites',[]),'sites','allowed_sites')
-    if 'traffic_mode' in data and data['traffic_mode'] is not None:
-        if data['traffic_mode'] not in TRAFFIC_MODES:
+    if 'traffic_mode' in data:
+        if data['traffic_mode'] is None:
+            data.pop('traffic_mode',None)
+        elif data['traffic_mode'] not in TRAFFIC_MODES:
             raise HTTPException(422,'traffic_mode must be split or full')
-    if 'max_sessions' in data and data['max_sessions'] is not None:
-        val=data['max_sessions']
-        if type(val) is not int or not 1<=val<=MAX_SESSIONS:
-            raise HTTPException(422,f'max_sessions must be an integer 1..{MAX_SESSIONS}')
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('groups')):
+    if 'max_sessions' in data:
+        if data['max_sessions'] is None:
+            data.pop('max_sessions',None)
+        else:
+            val=data['max_sessions']
+            if type(val) is not int or not 1<=val<=MAX_SESSIONS:
+                raise HTTPException(422,f'max_sessions must be an integer 1..{MAX_SESSIONS}')
+    if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in rows('groups')):
         raise HTTPException(409,'Name already exists')
     return data
 
@@ -689,49 +1030,73 @@ def validate_route(body,old):
     try:data['name']=safe(data.get('name'))
     except ValueError:raise HTTPException(422,'name wajib: 1-128 karakter A-Z a-z 0-9 _ @ . : -')
     if 'destination_cidr' not in data:raise HTTPException(422,'destination_cidr wajib')
-    try:dst=cidr(data['destination_cidr'])
+    try:
+        dst=cidr(data['destination_cidr'])
+        dst_net=ipaddress.IPv4Network(dst)
     except Exception:raise HTTPException(422,'destination_cidr harus CIDR IPv4 valid')
-    if dst.endswith('/0'):raise HTTPException(422,'destination_cidr tidak boleh 0.0.0.0/0')
+    _check_forbidden_net(dst_net,'destination_cidr',min_prefix=2)
     from pool import network as pool_network
     try:pool=pool_network()
     except Exception:pool=None
-    if pool and ipaddress.IPv4Network(dst).overlaps(pool):
+    if pool and dst_net.overlaps(pool):
         raise HTTPException(422,'destination_cidr tidak boleh overlap dengan pool VIP C2S')
+    for ln in gateway_lan_nets():
+        if dst_net.overlaps(ln):
+            raise HTTPException(422,f'destination_cidr tidak boleh overlap dengan VPC/LAN gateway ({ln})')
     data['destination_cidr']=dst
 
+    gw_ips=_gateway_host_ips()
     gw=data.get('gateway')
     if gw in (None,''):
         data['gateway']=None
     else:
         try:
             addr=ipaddress.IPv4Address(gw)
-            if addr==ipaddress.IPv4Address('0.0.0.0'):raise ValueError()
+            if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_reserved or str(addr)=='255.255.255.255':
+                raise ValueError()
+            if str(addr) in gw_ips:
+                raise HTTPException(422,'gateway tidak boleh berupa IP gateway sendiri')
             data['gateway']=str(addr)
+        except HTTPException:raise
         except Exception:raise HTTPException(422,'gateway harus IPv4 valid')
 
     iface=data.get('interface')
     if iface in (None,''):
         data['interface']=None
     else:
+        pub_if=os.environ.get('VPNAAS_PUBLIC_IF','ens3').strip()
         if not isinstance(iface,str) or not IFNAME_RE.fullmatch(iface) or iface=='lo':
             raise HTTPException(422,'interface tidak valid')
+        if pub_if and iface==pub_if:
+            raise HTTPException(422,'interface static route tidak boleh memakai interface publik gateway')
         data['interface']=iface
 
+    all_sites=rows('sites')
+    other_routes=[r for r in rows('routes') if r['id']!=old.get('id')]
     site_id=data.get('site_id')
     if site_id is None:
         data['site_id']=None
+        for other in all_sites:
+            other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,other_routes)]
+            if any(dst_net.overlaps(n) for n in other_nets):
+                raise HTTPException(422,f"destination_cidr overlap dengan site '{other['name']}'")
     else:
-        all_sites=rows('sites')
         if type(site_id) is not int or not any(s['id']==site_id for s in all_sites):
             raise HTTPException(422,'site_id tidak ditemukan')
-        other_routes=[r for r in rows('routes') if r['id']!=old.get('id')]
-        dst_net=ipaddress.IPv4Network(dst)
         for other in all_sites:
             if other['id']==site_id:continue
             other_nets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(other,other_routes)]
             if any(dst_net.overlaps(n) for n in other_nets):
                 raise HTTPException(422,f"destination_cidr overlap dengan site '{other['name']}'")
+        for r in other_routes:
+            if r.get('site_id') is None and r.get('destination_cidr'):
+                if dst_net.overlaps(ipaddress.IPv4Network(r['destination_cidr'])):
+                    raise HTTPException(422,f"destination_cidr overlap dengan static route lokal '{r['name']}'")
         data['site_id']=site_id
+
+    for cname,cnets in _legacy_connection_remote_nets():
+        if any(dst_net.overlaps(cn) for cn in cnets):
+            raise HTTPException(422,f"destination_cidr overlap dengan koneksi S2S '{cname}'")
 
     if not data['gateway'] and not data['interface'] and data['site_id'] is None:
         raise HTTPException(422,'Minimal satu dari gateway, interface, atau site_id wajib diisi')
@@ -744,7 +1109,7 @@ def validate_route(body,old):
         raise HTTPException(422,'description tidak valid')
     data['description']=desc
 
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('routes')):
+    if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in rows('routes')):
         raise HTTPException(409,'Name already exists')
     if any(x['destination_cidr']==data['destination_cidr'] and x['id']!=old.get('id') for x in rows('routes')):
         raise HTTPException(409,'Route untuk destination_cidr tersebut sudah ada')
@@ -789,8 +1154,16 @@ def validate_policy(body,old):
         raise HTTPException(422,'source_type harus cidr, site, user, atau group')
     data['source_type']=source_type
     if source_type=='cidr':
-        try:data['source_cidr']=cidr(data['source_cidr'])
-        except (KeyError,ValueError,TypeError):raise HTTPException(422,'Invalid fields; credentials must be 8-128 safe printable characters')
+        try:
+            src_c=cidr(data['source_cidr'])
+            src_net=ipaddress.IPv4Network(src_c)
+        except (KeyError,ValueError,TypeError):
+            raise HTTPException(422,'Invalid fields; credentials must be 8-128 safe printable characters')
+        if src_net.prefixlen==0:
+            raise HTTPException(422,'source_cidr tidak boleh 0.0.0.0/0')
+        if action=='allow' and src_net.prefixlen<8:
+            raise HTTPException(422,'source_cidr untuk policy allow minimal prefix /8')
+        data['source_cidr']=src_c
         data.pop('source_ref',None)
     else:
         kind_map={'site':'sites','user':'users','group':'groups'}
@@ -805,8 +1178,16 @@ def validate_policy(body,old):
         raise HTTPException(422,'destination_type harus cidr, site, atau vpc')
     data['destination_type']=dest_type
     if dest_type=='cidr':
-        try:data['destination_cidr']=cidr(data['destination_cidr'])
-        except (KeyError,ValueError,TypeError):raise HTTPException(422,'Invalid fields; credentials must be 8-128 safe printable characters')
+        try:
+            dst_c=cidr(data['destination_cidr'])
+            dst_net=ipaddress.IPv4Network(dst_c)
+        except (KeyError,ValueError,TypeError):
+            raise HTTPException(422,'Invalid fields; credentials must be 8-128 safe printable characters')
+        if dst_net.prefixlen==0:
+            raise HTTPException(422,'destination_cidr tidak boleh 0.0.0.0/0')
+        if action=='allow' and dst_net.prefixlen<8:
+            raise HTTPException(422,'destination_cidr untuk policy allow minimal prefix /8')
+        data['destination_cidr']=dst_c
         data.pop('destination_ref',None)
     elif dest_type=='site':
         ref=data.get('destination_ref')
@@ -822,7 +1203,7 @@ def validate_policy(body,old):
         if not isinstance(data['description'],str) or not DESC_RE.fullmatch(data['description']):
             raise HTTPException(422,'description tidak valid')
 
-    if any(x['name']==data['name'] and x['id']!=old.get('id') for x in rows('policies')):
+    if any(x['name'].casefold()==data['name'].casefold() and x['id']!=old.get('id') for x in rows('policies')):
         raise HTTPException(409,'Name already exists')
     return data
 
@@ -881,32 +1262,52 @@ def validate(kind,body,old=None,inline_cert_pending=False):
             raise HTTPException(422,f'max_sessions must be an integer 1..{MAX_SESSIONS}')
     data={k:v for k,v in old.items() if k!='id'}
     data.update({k:v for k,v in body.items() if not (k in ('psk','password') and not v)})
+    gw_ips=_gateway_host_ips()
+    gw_cf={ip.casefold() for ip in gw_ips}
     try:
         data.setdefault('enabled',True)
         if type(data['enabled']) is not bool:raise ValueError()
         if kind=='connections':
-            data['name']=safe(data['name']);data['remote_address']=str(ipaddress.IPv4Address(data['remote_address']))
+            data['name']=safe(data['name'])
+            data['remote_address']=str(ipaddress.IPv4Address(data['remote_address']))
+            if data['remote_address'] in gw_ips:
+                raise HTTPException(422,'remote_address tidak boleh sama dengan IP gateway sendiri')
             data['remote_id']=safe(data.get('remote_id') or data['remote_address'])
-            local=ts_list(data.get('local_ts',os.environ.get('VPNAAS_LAN_CIDR','10.10.7.0/24')));remote=ts_list(data['remote_ts'])
-            taken_ids={(r.get(side) or {}).get('id') for r in rows('connections') if r['id']!=old.get('id') for side in SITES}
-            taken_ids.update(r.get('ike_id') for r in rows('sites') if r.get('ike_id'))
-            if data['remote_id'] in taken_ids:raise HTTPException(422,'remote_id sudah dipakai sebagai ID site VPN Hub')
+            local=ts_list(data.get('local_ts',os.environ.get('VPNAAS_LAN_CIDR','10.10.7.0/24')))
+            remote=ts_list(data['remote_ts'])
+            taken_ids=_all_taken_ike_ids('connections',old.get('id'))
+            if data['remote_id'].casefold() in taken_ids or data['remote_id'].casefold() in gw_cf:
+                raise HTTPException(422,'remote_id sudah dipakai sebagai ID koneksi/site lain atau IP gateway')
+            remote_nets=[ipaddress.IPv4Network(x) for x in remote]
+            for ln in gateway_lan_nets():
+                if any(rn.overlaps(ln) for rn in remote_nets):
+                    raise HTTPException(422,f'remote_ts tidak boleh overlap dengan VPC/LAN gateway ({ln})')
+            all_routes=rows('routes')
+            for s in rows('sites'):
+                snets=[ipaddress.IPv4Network(x) for x in site_effective_subnets(s,all_routes)]
+                if any(rn.overlaps(sn) for rn in remote_nets for sn in snets):
+                    raise HTTPException(422,f"remote_ts overlap dengan site '{s['name']}'")
             data['local_ts']=','.join(local);data['remote_ts']=','.join(remote);data['psk']=credential(data['psk'])
         elif kind=='users':
             data['username']=safe(data['username'])
+            if data['username'].casefold() in gw_cf:
+                raise HTTPException(422,'username tidak boleh sama dengan IP gateway')
             data.setdefault('auth_method','eap-mschapv2')
             if data['auth_method']=='eap-mschapv2':
+                if fips_mode():
+                    raise HTTPException(422,'auth_method eap-mschapv2 tidak diizinkan saat VPNAAS_FIPS_MODE=1; gunakan eap-tls atau pubkey')
                 data.pop('cert_id',None)
                 if not data.get('password'):
                     raise HTTPException(422,'Password wajib diisi untuk metode eap-mschapv2')
                 data['password']=credential(data['password'])
             else:
-                if data.get('password'):data['password']=credential(data['password'])
+                # Never carry stale plaintext password onto cert-based accounts.
+                data.pop('password',None)
                 if not inline_cert_pending:
                     if 'cert_id' not in data or data['cert_id'] is None:
                         raise HTTPException(422,'cert_id wajib untuk autentikasi sertifikat (pubkey/eap-tls)')
                     allow_rev=(not data['enabled']) and (data['cert_id']==old.get('cert_id'))
-                    data['cert_id']=_check_cert(data['cert_id'],'user',allow_revoked=allow_rev)
+                    data['cert_id']=_check_cert(data['cert_id'],'user',allow_revoked=allow_rev,owner_kind='users',owner_id=old.get('id'))
             data['groups']=_check_id_list(data.get('groups',[]),'groups','groups')
             data['allowed_sites']=_check_id_list(data.get('allowed_sites',[]),'sites','allowed_sites')
             data.setdefault('allow_vpc',False)
@@ -927,8 +1328,7 @@ def validate(kind,body,old=None,inline_cert_pending=False):
                 raise HTTPException(422,'Minimal satu tujuan akses wajib diisi: allow_vpc, allow_all_sites, allowed_sites, allowed_cidrs, atau groups')
             if data['allow_vpc'] and not (data['allowed_cidrs'] or data['allow_all_sites'] or data['groups'] or data['allowed_sites']) and not vpc_cidrs():
                 raise HTTPException(422,'VPC / LAN privat belum terdeteksi di server; isi allowed_cidrs, static route lokal, atau pilih site')
-            # 0/0 is expressed by traffic_mode=full, never as a LAN grant.
-            if any(c.endswith('/0') for c in data['allowed_cidrs']):raise ValueError()
+            data['allowed_cidrs']=_validate_c2s_allowed_cidrs(data['allowed_cidrs'],label='allowed_cidrs')
             data.setdefault('traffic_mode','split')
             data.setdefault('max_sessions',DEFAULT_MAX_SESSIONS)
             if type(data['max_sessions']) is not int or not 1<=data['max_sessions']<=MAX_SESSIONS:raise ValueError()
@@ -945,5 +1345,6 @@ def validate(kind,body,old=None,inline_cert_pending=False):
         check_selectors(local,remote)
         if not old.get('id'):data['topology']='direct'
     unique='username' if kind=='users' else 'name'
-    if any(x[unique]==data[unique] and x['id']!=old.get('id') for x in rows(kind)):raise HTTPException(409,'Name already exists')
+    if any(x[unique].casefold()==data[unique].casefold() and x['id']!=old.get('id') for x in rows(kind)):
+        raise HTTPException(409,'Name already exists')
     return data

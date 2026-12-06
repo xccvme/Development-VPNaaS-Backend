@@ -173,13 +173,13 @@ POST/PUT mengembalikan objek dengan **semua** field berikut (tanpa password): `i
 | Field tambahan GET list/detail | Bentuk / arti |
 |---|---|
 | `runtime_status` | `Active`, `Down`, atau `Unknown` |
-| `session_count` | integer jumlah IKE ESTABLISHED dengan minimal satu CHILD INSTALLED; `null` bila Unknown. UI menampilkan `session_count/max_sessions` |
+| `session_count` | integer jumlah sesi IKE ESTABLISHED/REKEYING yang memiliki CHILD INSTALLED **atau** virtual IP terpasang (termasuk sesi Windows/iOS/macOS standby idle); `null` bila Unknown. UI menampilkan `session_count/max_sessions` |
 | `virtual_ips` | array string VIP yang teramati pada seluruh sesi cocok, bukan hanya sesi aktif; unik dan terurut |
 | `sessions` | array objek sesi cocok; kosong bila tidak ada atau Unknown |
 
 Setiap `sessions[]` mempunyai `ike_id` string atau null, `ike_state` string atau null, `remote_address` string atau null, `virtual_ips` array string, dan `children` array. Hanya CHILD berstatus INSTALLED dimasukkan ke `children`; setiap anak mempunyai `child_id` string atau null, `state: "INSTALLED"`, `bytes_in` integer, `bytes_out` integer. Counter adalah snapshot byte daemon, bukan bandwidth per detik. Jangan menganggap ID IKE/CHILD sebagai integer JSON.
 
-`Active` memerlukan IKE **ESTABLISHED** dan CHILD **INSTALLED**, dicocokkan dengan identitas EAP terautentikasi (fallback nama konfigurasi bila identitas tidak tersedia). `Down` berarti snapshot valid tanpa pasangan aktif, bukan sekadar `enabled=false`. `Unknown` berarti daemon gagal/timeout, output tidak lengkap/rusak, atau dry-run; nilainya `session_count:null`, `virtual_ips:[]`, `sessions:[]`. `enabled` hanya pengaturan administratif, bukan bukti koneksi. POST/PUT tidak menyertakan snapshot runtime; lakukan GET list/detail lagi.
+`Active` memerlukan IKE **ESTABLISHED/REKEYING** dengan CHILD **INSTALLED** atau Virtual IP terpasang (sehingga klien yang sedang standby/idle setelah CHILD SA di-rekey/clear tetap terbaca `Online`), dicocokkan case-insensitive terhadap identitas EAP atau SAN sertifikat terikat. `Down` berarti snapshot valid tanpa sesi aktif, bukan sekadar `enabled=false`. `Unknown` berarti daemon gagal/timeout, output tidak lengkap/rusak, atau dry-run; nilainya `session_count:null`, `virtual_ips:[]`, `sessions:[]`. `enabled` hanya pengaturan administratif, bukan bukti koneksi. POST/PUT tidak menyertakan snapshot runtime; lakukan GET list/detail lagi.
 
 ### Batas sesi bersamaan (`max_sessions`)
 
@@ -454,35 +454,38 @@ Route dokumentasi `/docs`, `/redoc`, dan `/openapi.json` dinonaktifkan secara pu
 | Metode | Path | Role Min | Fungsi |
 |---|---|---|---|
 | GET | `/api/ready` | readonly | Deep readiness probe provisioning CP (SQLite, strongSwan/VICI, nftables, PKI) — `200` READY / `503` DEGRADED |
-| GET | `/api/gateway` | readonly | Metadata gateway Enterprise (`protocol: "IPsec/IKEv2"`, `fips_compliant`, `fips_profile`, `vpc_cidrs`, `counts`, `region`, `tenant_id`, `instance_id`, `public_ip`, `pool_cidr`, `capabilities`, `pki`) |
+| GET | `/api/gateway` | readonly | Metadata gateway Enterprise (`protocol: "IPsec/IKEv2"`, `fips_compliant` dinamis, `crypto_profile`, `fips_profile`, `vpc_cidrs`, `counts`, `region`, `tenant_id`, `instance_id`, `public_ip`, `pool_cidr`, `capabilities`, `pki`) |
+| GET | `/api/fips-status` | readonly | Pemeriksaan jujur 5-layer FIPS 140-3 platform (Kernel FIPS, OpenSSL provider, strongSwan plugins, Python `cryptography`, dan akun `eap-mschapv2` aktif) |
 | GET | `/api/openapi.json` | readonly | Spesifikasi OpenAPI terautentikasi |
 | GET / POST / DELETE | `/api/tokens`, `/api/tokens/{id}` | admin | Manajemen token API berbasis hash SHA-256 (plaintext dikembalikan sekali saat create, `no-store`) |
-| GET / POST / PUT / DELETE | `/api/sites`, `/api/sites/{id}` | readonly / operator | **Enterprise Multi-Site S2S (Site-A → Site-N)** satu per satu, peering selektif simetris (`peer_sites` + `peer_site_details`), default-deny inter-site, auth `psk` atau `pubkey`, custom FIPS IKE/ESP presets, runtime (`online`, `connection_state`: `online\|offline\|unknown`, `last_connected_at`, `last_remote_host`, `effective_subnets`) |
-| GET | `/api/sites/{id}/config?vendor=...&dynamic_ts=true\|false` | operator | Generator config S2S multi-vendor: `generic` (Enterprise Manual Parameter Sheet `.conf` untuk MikroTik/Switch/Firewall apa pun), `swanctl` & `script` (default `dynamic_ts=true`: **Zero-Touch IKEv2 Narrowing**), `mikrotik` (termasuk inbound NAT masquerade bila `nat=true`), `fortigate`, `cisco` (`no-store`) |
+| GET / POST / PUT / DELETE | `/api/sites`, `/api/sites/{id}` | readonly / operator | **Enterprise Multi-Site S2S (Site-A → Site-N)** satu per satu, peering selektif simetris (`peer_sites` + `peer_site_details`), default-deny inter-site, auth `psk` atau `pubkey`, custom IKE/ESP presets, runtime (`online`, `connection_state`: `online\|offline\|unknown`, `last_connected_at`, `last_remote_host`, `effective_subnets`) |
+| GET | `/api/sites/{id}/config?vendor=...&dynamic_ts=true\|false` | operator | Generator config S2S multi-vendor: `generic` (Enterprise Manual Parameter Sheet `.conf` untuk MikroTik/Switch/Firewall apa pun), `swanctl` & `script` (default `dynamic_ts=true`: **Zero-Touch IKEv2 Narrowing**), `mikrotik` (termasuk inbound NAT masquerade & `ipsec-policy=in,ipsec`), `fortigate`, `cisco` (`no-store`) |
 | POST | `/api/sites/{id}/connect`, `/disconnect` | operator | Inisiasi/terminasi tunnel Multi-Site (`409` bila disabled atau `%any`) |
 | GET / POST / PUT / DELETE | `/api/users`, `/api/users/{id}` | readonly / operator | **Enterprise C2S IPsec/IKEv2** dengan pilihan akses fleksibel: `allow_vpc` (VPC/NAT server, bekerja meski 0 site), `allow_all_sites` (semua site S2S termasuk site baru), `allowed_sites` (site spesifik), `groups`, `allowed_cidrs`, plus runtime `online`, `last_connected_at`, `effective_cidrs`, `effective_site_ids`, `access_summary` |
 | GET / POST / PUT / DELETE | `/api/groups`, `/api/groups/{id}` | readonly / operator | Grup user C2S (`allowed_cidrs`, `allowed_sites`, `traffic_mode`, `max_sessions`) |
 | POST | `/api/users/{id}/disconnect` | operator | Putuskan seluruh sesi aktif milik akun C2S |
 | POST | `/api/users/{id}/sessions/{ike_id}/disconnect` | operator | Putuskan 1 sesi IKE spesifik berdasarkan numeric `ike_id` |
-| GET | `/api/users/{id}/profile?format=...` | operator | Profil multi-platform: `json` (default), `manual` (panduan `.conf`), `mobileconfig` (macOS/iOS), `sswan` (Android strongSwan), `windows` (`.ps1`) |
-| GET / POST / PUT / DELETE | `/api/routes`, `/api/routes/{id}` | readonly / operator | Static routing Linux terisolasi (`proto 188`) |
+| GET / POST | `/api/users/{id}/profile` | operator / admin | Profil multi-platform: `json` (default, tanpa `password` kecuali admin menyertakan `include_password=true` untuk Credentials Vault), `manual` (`.conf`), `mobileconfig` (macOS/iOS), `sswan` (Android strongSwan), `windows` (`.ps1`); terima passphrase `.p12` via header `X-P12-Passphrase` atau body `POST` |
+| GET / POST / PUT / DELETE | `/api/routes`, `/api/routes/{id}` | readonly / operator | Static routing Linux terisolasi (`proto 188`) dengan rollback otomatis bila gagal parsial |
 | GET | `/api/routes/live` | readonly | Status sinkronisasi static route + tabel route kernel `main` |
-| GET | `/api/policies/{id}` | readonly | Detail 1 firewall policy (kini mendukung `action: allow\|deny`, `ports`, `priority`, `source_type/ref` `cidr\|site\|user\|group`, `destination_type/ref` `cidr\|site\|vpc`) |
+| GET | `/api/policies/{id}` | readonly | Detail 1 firewall policy (`action: allow\|deny`, `ports`, `priority`, `source_type/ref` `cidr\|site\|user\|group`, `destination_type/ref` `cidr\|site\|vpc`); dievaluasi dalam urutan terpadu `(priority, id)` |
 | GET | `/api/pki/ca`, `/api/pki/ca/cert?format=pem\|crt` | readonly | Info & unduh Root CA (`.pem` / `.crt`) |
 | GET / POST | `/api/pki/server`, `/api/pki/server/rotate` | readonly / admin | Info masa berlaku sertifikat server & rotasi tanpa mengganti CA |
-| GET / POST | `/api/pki/certs`, `/api/pki/certs/{id}` | readonly / operator | Terbitkan & lihat sertifikat X.509 untuk user (`clientAuth`) atau site (`clientAuth`+`serverAuth`) |
-| GET | `/api/pki/certs/{id}/bundle?format=pem\|p12\|crt\|key` | operator | Unduh bundle JSON PEM, PKCS#12 `.p12`, sertifikat leaf `.crt`, atau private key `.key` (`no-store`) |
-| POST | `/api/pki/certs/{id}/revoke` | operator | Cabut sertifikat, bangun & pasang ulang CRL (`/etc/swanctl/x509crl/ca.crl`), dan putus SA aktif terkait |
+| GET / POST | `/api/pki/certs`, `/api/pki/certs/{id}` | readonly / operator | Terbitkan (RSA-3072, 1-cert-1-owner) & lihat sertifikat X.509 untuk user (`clientAuth`) atau site (`clientAuth`+`serverAuth`) |
+| POST | `/api/pki/certs/sign-csr` | operator | Tandatangani CSR eksternal tanpa menyimpan private key di gateway |
+| GET / POST | `/api/pki/certs/{id}/bundle` | operator | Unduh bundle PEM, `.crt`, `.key`, atau `.p12` (`.p12` wajib passphrase ≥ 8 karakter via header `X-P12-Passphrase` / body `POST`; sertifikat revoked → `410`) |
+| POST | `/api/pki/certs/{id}/revoke` | operator | Cabut sertifikat, bangun & pasang ulang CRL dengan RFC 5280 `CRLNumber` (`/etc/swanctl/x509crl/ca.crl`), dan putus SA aktif terkait |
 | GET | `/api/pki/crl` | readonly | Unduh CRL PEM terbaru |
+| GET / POST | `/api/backup/export`, `/api/backup/import` | admin | Ekspor/impor state penuh + PKI (enkripsi opsional AES-256-GCM via header `X-Backup-Passphrase`, validasi semantik `SAVEPOINT`, default `restore_tokens=false` di API) |
 | GET | `/api/monitoring/tunnels` | readonly | Ringkasan telemetry terpadu (C2S + Multi-Site + Hub + Direct, total bytes in/out) |
 | GET | `/api/logs?source=...&lines=...` | readonly | Pembaca log `journalctl` dengan redaksi otomatis secret/token/PSK/password |
-| POST | `/api/diagnostics/check` | operator | Verifikasi jalur (route + tunnel SA + evaluasi ACL + opsional ping terbatas) |
+| POST | `/api/diagnostics/check` | operator | Verifikasi jalur (route + tunnel SA + evaluasi ACL prioritas terpadu + dataplane reachability + opsional ping terbatas) |
 
-### Catatan Perbaikan Bug & Hardening v2.0
+### Catatan Perbaikan Bug & Hardening v2.0 – v2.1
 
-1. **Anti-Leak Plaintext S2S (`rt ipsec exists`)**: Rule forward Hub transit kini menegakkan `meta ipsec exists rt ipsec exists accept` dan Direct outbound menegakkan `rt ipsec exists accept` sehingga trafik tidak pernah bocor keluar interface publik ketika tunnel peer sedang down.
-2. **Dukungan C2S → S2S pada `VPNAAS_ROUTE_AUTO=1`**: Grant C2S yang mengarah ke subnet site S2S aktif (via `allowed_cidrs`, `allowed_sites`, atau `groups`) kini diterjemahkan menjadi `rt ipsec exists accept` dan `local_ts` hub menyertakan pool VIP C2S untuk jalur balik.
-3. **Urutan `apply` sebelum `revoke`**: Pada mutasi `PUT`/`DELETE`, konfigurasi baru diterapkan dulu sebelum revokasi SA, sehingga kegagalan apply tidak memutus sesi aktif secara sia-sia dan sesi yang dicabut tidak sempat reconnect dengan kredensial lama.
-4. **Telemetry Akurat**: `hub_runtime()` dan `direct_runtime()` kini melaporkan `unknown` (bukan `down`) saat daemon error/dry-run, selaras dengan `user_runtime()` dan UI.
-5. **Thread-Safety**: `GET /api/status` kini membaca SQLite di dalam `store.lock`.
-6. **Skalabilitas Opsional**: `VPNAAS_POOL_ALLOW_CUSTOM=1` memungkinkan pool privat `/20`..`/24` (hingga 4.094 lease) di luar default `/24` (`172.31.201..250.0/24`), dan `VPNAAS_USE_VICI=1` mengaktifkan pembacaan VICI socket native dengan fallback otomatis ke `swanctl`.
+1. **Anti-Leak Plaintext S2S (`rt ipsec exists`) & Gateway `chain input`**: Rule forward Hub transit menegakkan `meta ipsec exists rt ipsec exists accept`, Direct outbound menegakkan `rt ipsec exists accept`, dan `chain input` memblokir akses VPN ke port manajemen gateway (`22`, `8000`, `8080`) tanpa memengaruhi SSH admin non-IPsec.
+2. **Dukungan C2S → S2S pada `VPNAAS_ROUTE_AUTO=1`**: Grant C2S yang mengarah ke subnet site S2S aktif (via `allowed_cidrs`, `allowed_sites`, atau `groups`) diterjemahkan menjadi `rt ipsec exists accept` dan `local_ts` hub menyertakan pool VIP C2S untuk jalur balik.
+3. **Reload Non-Disruptif & Urutan `apply` sebelum `revoke`**: Reload strongSwan menggunakan diff-based unload + `swanctl --load-all` (tanpa `--clear`) sehingga tunnel sehat lain tidak ikut putus. Edit metadata site (`description`/`name`) tidak lagi memutus SA aktif.
+4. **PKI & Koeksistensi EAP**: Leaf cert default RSA-3072, pinning per-peer `certs = peer-<id>.pem`, `revocation = strict`, CRL awal + `CRLNumber`, dukungan CSR signing, dan `c2s-eap-discovery` mendukung koeksistensi `eap-mschapv2` + `eap-tls` via `eap-dynamic`.
+5. **Audit & Rate Limiting**: Sliding-window rate limiter gagal autentikasi (`429` + `Retry-After`) dan audit log diperkaya (`actor`, `role`, `source_ip`, `outcome`, `detail`) termasuk `auth_fail`, `view_vault`, `download_profile`, `download_bundle`, dan `backup export/import`.
+6. **Roadmap Security & FIPS 140-3**: Lihat [security-and-fips-roadmap.md](security-and-fips-roadmap.md) untuk daftar kebijakan aktif (Paket A–D) serta catatan item deferred (Paket D ketat & Paket E OS/Kernel FIPS 140-3).

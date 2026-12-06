@@ -311,10 +311,13 @@ def _render_backend_env(net: dict, db_path: str, pool_cidr: str, extra: dict) ->
         val = (extra.get(mk) or '').strip()
         if val and META_VAL_RE.fullmatch(val):
             lines.append(f'{mk}={val}')
-    for ok in ('VPNAAS_POOL_ALLOW_CUSTOM', 'VPNAAS_PUBLIC_DOCS', 'VPNAAS_SESSION_LIMIT', 'VPNAAS_PIN_NETWORK'):
+    for ok in ('VPNAAS_POOL_ALLOW_CUSTOM', 'VPNAAS_PUBLIC_DOCS', 'VPNAAS_SESSION_LIMIT', 'VPNAAS_PIN_NETWORK', 'VPNAAS_FIPS_MODE'):
         val = (extra.get(ok) or '').strip()
         if val in ('0', '1'):
             lines.append(f'{ok}={val}')
+    prof = (extra.get('VPNAAS_CRYPTO_PROFILE') or '').strip().lower()
+    if prof in ('compat', 'fips', 'cnsa'):
+        lines.append(f'VPNAAS_CRYPTO_PROFILE={prof}')
     if pool_cidr:
         lines.append(f'VPNAAS_POOL_CIDR={pool_cidr}')
     return '\n'.join(lines) + '\n'
@@ -499,7 +502,8 @@ def bootstrap(
 
     extra = {}
     for mk in ('VPNAAS_REGION', 'VPNAAS_TENANT_ID', 'VPNAAS_INSTANCE_ID', 'VPNAAS_API_HOST', 'VPNAAS_API_PORT',
-               'VPNAAS_POOL_ALLOW_CUSTOM', 'VPNAAS_PUBLIC_DOCS', 'VPNAAS_SESSION_LIMIT', 'VPNAAS_PIN_NETWORK'):
+               'VPNAAS_POOL_ALLOW_CUSTOM', 'VPNAAS_PUBLIC_DOCS', 'VPNAAS_SESSION_LIMIT', 'VPNAAS_PIN_NETWORK',
+               'VPNAAS_FIPS_MODE', 'VPNAAS_CRYPTO_PROFILE'):
         short = mk.replace('VPNAAS_', '')
         extra[mk] = boot_overrides.get(mk) or boot_overrides.get(short) or old_env.get(mk) or ''
     if not extra['VPNAAS_INSTANCE_ID'] and curr_identity.get('cloud_instance_id'):

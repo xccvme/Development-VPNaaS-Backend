@@ -1,6 +1,7 @@
 """Conservative kernel-route reconciliation and S2S-aware C2S dataplane routing.
 
-No interface or DHCP management; only reconciles owned `table inet vpnaas`.
+No interface or DHCP management; only reconciles owned `table inet vpnaas`,
+owned `proto 188` routes, and strongSwan configs under a reentrant cross-process lock.
 """
 import ipaddress
 import json
@@ -16,18 +17,29 @@ except ImportError:  # pragma: no cover - non-POSIX dev hosts
     fcntl = None
 
 _LOCAL_APPLY_LOCK = threading.RLock()
+_LOCK_TLS = threading.local()
 
 
 @contextmanager
 def configuration_lock():
+    """Reentrant thread + cross-process lock preventing API vs reconcile timer races."""
     with _LOCAL_APPLY_LOCK:
-        if fcntl is None:
-            yield
+        depth = getattr(_LOCK_TLS, 'depth', 0)
+        if fcntl is None or depth > 0:
+            _LOCK_TLS.depth = depth + 1
+            try:
+                yield
+            finally:
+                _LOCK_TLS.depth = depth
             return
         lock_path = os.environ.get('VPNAAS_APPLY_LOCK', '/run/vpnaas-apply.lock')
         with open(lock_path, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            _LOCK_TLS.depth = 1
+            try:
+                yield
+            finally:
+                _LOCK_TLS.depth = 0
 
 
 PUBLIC_ROUTE_TABLE = '188'
@@ -89,15 +101,7 @@ def public_interface(routes):
 
 
 def ensure_public_routing(routes=None):
-    """Protect inbound SSH/IKEv2 and outbound internet on multi-NIC VMs (e.g. OpenStack).
-
-    1. Pins replies sourced from the public NIC's IPv4 to table 188 (ip rule pref 250,
-       after strongSwan table 220 and before main) so a lower-metric default route on a
-       private NIC can never hijack SSH or IPsec handshakes into asymmetric drop.
-    2. When another NIC advertises a competing lower/equal-metric default route in table
-       main, installs an owned `proto 188` higher-priority default route on the public NIC
-       without deleting DHCP/cloud-init routes.
-    """
+    """Protect inbound SSH/IKEv2 and outbound internet on multi-NIC VMs (e.g. OpenStack)."""
     if os.environ.get('VPNAAS_DRY_RUN') == '1':
         return {'changed': False, 'dry_run': True}
     routes = snapshot() if routes is None else routes
@@ -105,7 +109,6 @@ def ensure_public_routing(routes=None):
     if not pub_if:
         return {'changed': False, 'reason': 'no_public_interface'}
 
-    # Find the native (non-proto-188) default route on pub_if to get its true gateway/metric.
     pub_native = [
         r for r in routes
         if r.get('dst') == 'default' and r.get('dev') == pub_if and r.get('gateway') and str(r.get('protocol', '')) != PUBLIC_ROUTE_PROTO
@@ -131,7 +134,6 @@ def ensure_public_routing(routes=None):
 
     changed = False
 
-    # 1. Source policy routing table 188 for pub_src -> ALWAYS reply via pub_if/pub_gw!
     if pub_src:
         for r in routes:
             if r.get('dev') == pub_if and r.get('scope') == 'link' and r.get('dst') and r.get('dst') != 'default':
@@ -162,7 +164,6 @@ def ensure_public_routing(routes=None):
             )
             changed = True
 
-    # 2. Competing private-NIC default route guard in table main (owned proto 188 only).
     other_defaults = [
         r for r in routes
         if r.get('dst') == 'default' and r.get('dev') != pub_if and str(r.get('protocol', '')) != PUBLIC_ROUTE_PROTO
@@ -279,12 +280,12 @@ def is_s2s_target(cidr, s2s_nets):
     return any(target.subnet_of(net) for net in s2s_nets)
 
 
-def diagnostics(users, connections=None, sites=None, groups=None, routes=None):
+def diagnostics(users, connections=None, sites=None, groups=None, routes=None, policies=None):
     kroutes = snapshot()
     public = public_interface(kroutes)
     s2s_nets = s2s_subnet_networks(connections, sites, routes=routes)
     from store import effective_user_cidrs
-    cidrs = sorted({c for u in users if u.get('enabled', True) for c in effective_user_cidrs(u, groups, sites, routes)})
+    cidrs = sorted({c for u in users if u.get('enabled', True) for c in effective_user_cidrs(u, groups, sites, routes, policies=policies)})
     result = []
     for c in cidrs:
         dev = private_route(c, kroutes, public)
@@ -302,7 +303,7 @@ def diagnostics(users, connections=None, sites=None, groups=None, routes=None):
     }
 
 
-def route_firewall(text, users, connections=None, sites=None, groups=None, routes=None):
+def route_firewall(text, users, connections=None, sites=None, groups=None, routes=None, policies=None):
     from vpn import session_vips, public_if
     from pool import network
     from store import effective_user_cidrs
@@ -317,8 +318,8 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
     for u in users:
         if not u.get('enabled', True):
             continue
-        user_cidrs = effective_user_cidrs(u, groups, sites, routes)
-        for v in session_vips(u):
+        user_cidrs = effective_user_cidrs(u, groups, sites, routes, policies=policies)
+        for v in session_vips(u, groups=groups):
             for cidr in user_cidrs:
                 dev = private_route(cidr, kroutes, public)
                 if dev:
@@ -327,7 +328,6 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
                         f'ip saddr {v} ip daddr {cidr} oifname "{dev}" masquerade',
                     )
                 elif is_s2s_target(cidr, s2s_nets):
-                    # C2S -> S2S site subnet: accept ONLY when routed into an active IPsec XFRM policy.
                     entry = (
                         f'ip saddr {v} ip daddr {cidr} rt ipsec exists accept',
                         None,
@@ -340,7 +340,6 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
                 grant_map[f'ip saddr {v} ip daddr {cidr} accept'] = entry
                 grant_map[f'ip saddr {v} ip daddr {cidr} rt ipsec exists accept'] = entry
 
-    # Resolve exact live private NIC (ens4, ens5, ...) for S2S -> VPC/LAN masquerade.
     from store import site_effective_subnets, ts_split, vpc_cidrs
     vpc_and_routes = vpc_cidrs(routes)
     s2s_nat = []
@@ -366,7 +365,13 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
     lines = text.splitlines()
     out = []
     nat = []
+    in_users_chain = False
     for line in lines:
+        if line.startswith('chain users {'):
+            in_users_chain = True
+        elif line == '}' and in_users_chain:
+            in_users_chain = False
+
         if line.startswith(f'ip saddr {pool} ip daddr ') and ' snat to ' in line:
             continue
         if ' oifname "' in line and line.endswith(' masquerade'):
@@ -376,21 +381,56 @@ def route_firewall(text, users, connections=None, sites=None, groups=None, route
         if line in grant_map:
             replacement, nat_rule = grant_map[line]
             line = replacement
-            if nat_rule:
+            if nat_rule and nat_rule not in nat:
                 nat.append(nat_rule)
+        elif in_users_chain and line.startswith('ip saddr ') and line.endswith(' accept') and ' oifname "' not in line:
+            # Explicit user/group ALLOW policy rules with protocol/port clauses: enforce same dataplane route guard.
+            m = re.match(r'^ip saddr (\S+) ip daddr (\S+) (.*)accept$', line)
+            if m:
+                src_v, dst_c, middle = m.group(1), m.group(2), m.group(3)
+                dev = private_route(dst_c, kroutes, public)
+                if dev:
+                    mid_clean = middle.replace('rt ipsec exists ', '')
+                    line = f'ip saddr {src_v} ip daddr {dst_c} oifname "{dev}" {mid_clean}accept'
+                    m_nat = f'ip saddr {src_v} ip daddr {dst_c} oifname "{dev}" masquerade'
+                    if m_nat not in nat:
+                        nat.append(m_nat)
+                elif is_s2s_target(dst_c, s2s_nets):
+                    if 'rt ipsec exists' not in middle:
+                        line = f'ip saddr {src_v} ip daddr {dst_c} rt ipsec exists {middle}accept'
+                else:
+                    line = f'ip saddr {src_v} ip daddr {dst_c} {middle}drop'
         out.append(line)
         if line.startswith('chain nat {'):
             out.extend(nat)
             out.extend(s2s_nat)
 
-    # Recheck every outbound VPN packet before established-flow acceptance:
+    # Recheck every outbound VPN packet in `chain forward` before established-flow acceptance:
     # detached private routes must not leak an existing flow via public default.
     established = 'ct state established,related accept'
-    if established in out and f'ip saddr {pool} drop' in out:
-        out.remove(established)
-        idx = out.index(f'ip saddr {pool} drop') + 1
-        out.insert(idx, established)
+    fwd_start = next((idx for idx, ln in enumerate(out) if ln.startswith('chain forward {')), -1)
+    if fwd_start >= 0:
+        fwd_end = next((idx for idx in range(fwd_start + 1, len(out)) if out[idx] == '}'), len(out))
+        est_idx = next((idx for idx in range(fwd_start + 1, fwd_end) if out[idx] == established), -1)
+        drop_idx = next((idx for idx in range(fwd_start + 1, fwd_end) if out[idx] == f'ip saddr {pool} drop'), -1)
+        if est_idx >= 0 and drop_idx >= 0 and est_idx < drop_idx:
+            out.pop(est_idx)
+            drop_idx = next(idx for idx in range(fwd_start + 1, len(out)) if out[idx] == f'ip saddr {pool} drop')
+            out.insert(drop_idx + 1, established)
     return '\n'.join(out) + '\n'
+
+
+def _extract_site_ts(block_text):
+    """Extract (set_of_local_ts, set_of_remote_ts) from a rendered site-n-<id> block."""
+    lts = set()
+    rts = set()
+    m1 = re.search(r'(?m)^\s*local_ts\s*=\s*(.+)$', block_text or '')
+    if m1:
+        lts = {x.strip() for x in m1.group(1).split(',') if x.strip()}
+    m2 = re.search(r'(?m)^\s*remote_ts\s*=\s*(.+)$', block_text or '')
+    if m2:
+        rts = {x.strip() for x in m2.group(1).split(',') if x.strip()}
+    return lts, rts
 
 
 def _extract_site_blocks(conf_text):
@@ -401,29 +441,51 @@ def _extract_site_blocks(conf_text):
     return found
 
 
+def _site_block_requires_revoke(old_blk, new_blk) -> bool:
+    """Terminate an active site SA ONLY when that site's rendered TS/auth/crypto block actually changed."""
+    return (old_blk or '') != (new_blk or '')
+
+
 def reconcile():
-    from vpn import CONF, firewall, run, atomic, render, reload_config, revoke
+    from vpn import CONF, firewall, run, atomic, render, reload_config, revoke, active_cert_ids, extract_conn_names
     from store import rows
     from pathlib import Path
+    import inspect
+    import pki
+    import routing
     with configuration_lock():
         try:
             ensure_public_routing()
         except Exception:
             pass
         conns, users, pols = rows('connections'), rows('users'), rows('policies')
-        sites, groups, routes = rows('sites'), rows('groups'), rows('routes')
-        # Keep swanctl.conf local_ts in sync whenever private NICs are hot-attached or detached.
+        sites, groups, routes, certs = rows('sites'), rows('groups'), rows('routes'), rows('certs')
+        # Re-apply static routes so NIC flaps / networkd restarts never leave proto-188 routes missing.
+        try:
+            routing.apply_routes(routes)
+        except Exception:
+            pass
+        # Keep CRL fresh automatically before nextUpdate expires.
+        try:
+            pki.ensure_fresh_crl([c for c in certs if c.get('revoked')])
+        except Exception:
+            pass
+        # Keep swanctl.conf local_ts and peer certs in sync when private NICs attach/detach.
         if sites or users:
             try:
-                rendered = render(conns, users, sites=sites, groups=groups, policies=pols, certs=rows('certs'), routes=routes)
+                pki.sync_peer_certs(certs, active_cert_ids(users, sites))
+                rendered = render(conns, users, sites=sites, groups=groups, policies=pols, certs=certs, routes=routes)
                 old_conf = CONF.read_text() if CONF.exists() else ''
                 if old_conf != rendered:
                     atomic(CONF, rendered)
-                    reload_config()
+                    if 'desired_conns' in inspect.signature(reload_config).parameters:
+                        reload_config(desired_conns=extract_conn_names(rendered))
+                    else:
+                        reload_config()
                     old_blocks = _extract_site_blocks(old_conf)
                     new_blocks = _extract_site_blocks(rendered)
                     for sid, new_blk in new_blocks.items():
-                        if sid in old_blocks and old_blocks[sid] != new_blk:
+                        if sid in old_blocks and old_blocks[sid] != new_blk and _site_block_requires_revoke(old_blocks[sid], new_blk):
                             try:
                                 revoke('sites', sid)
                             except Exception:

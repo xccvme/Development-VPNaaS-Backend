@@ -21,6 +21,8 @@ def test_monitoring_and_profile():
   assert c.get('/api/'+path).status_code==200
  r=c.post('/api/users',json={'username':'profile-test','password':'safe-password'}).json()
  p=c.get('/api/users/'+str(r['id'])+'/profile')
- assert p.status_code==200 and p.json()['password']=='safe-password'
+ assert p.status_code==200 and 'password' not in p.json()
  assert 'no-store' in p.headers['cache-control']
+ p_vault=c.get('/api/users/'+str(r['id'])+'/profile?include_password=true')
+ assert p_vault.status_code==200 and p_vault.json()['password']=='safe-password'
  c.delete('/api/users/'+str(r['id']))

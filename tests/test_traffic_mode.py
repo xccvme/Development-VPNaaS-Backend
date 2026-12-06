@@ -113,11 +113,14 @@ def test_firewall_split_only_output_is_unchanged():
     users = [dict(u, traffic_mode='split') for u in USERS[:2]]
     expected = ('table inet vpnaas {\nchain users {\nip saddr 172.31.201.4 ip daddr 10.10.7.0/24 accept\n'
                 'ip saddr 172.31.201.10 ip daddr 10.10.7.0/24 accept\ndrop\n}\n'
-                'chain forward { type filter hook forward priority 0; policy drop;\nct state established,related accept\n'
-                'ip saddr 172.31.201.0/24 meta ipsec exists jump users\nip saddr 172.31.201.0/24 drop\n}\n'
+                'chain forward { type filter hook forward priority 0; policy drop;\n'
+                'ip saddr 172.31.201.0/24 meta ipsec exists jump users\nip saddr 172.31.201.0/24 drop\n'
+                'ct state established,related accept\n}\n'
                 'chain nat { type nat hook postrouting priority srcnat; policy accept;\n'
                 'ip saddr 172.31.201.0/24 ip daddr 10.10.7.0/24 oifname "ens8" snat to 10.10.7.14\n}\n}\n')
     text=firewall([], users, [])
+    assert 'chain input { type filter hook input priority 0; policy accept;' in text
+    assert 'meta ipsec exists tcp dport { 22, 8000, 8080 } drop' in text
     before,rest=text.split('chain mss {',1)
     assert before+'chain forward {'+rest.split('chain forward {',1)[1] == expected
 

@@ -87,18 +87,32 @@ _ACTIVE_IKE_STATES = ('ESTABLISHED', 'REKEYING')
 _ACTIVE_CHILD_STATES = ('INSTALLED', 'REKEYING', 'UPDATING')
 
 
-def _user_matches_sa(user, sa):
-    # Authenticated EAP identity takes precedence over configuration name.
+def _user_matches_sa(user, sa, certs_by_id=None):
+    # Authenticated EAP identity takes precedence over configuration name (case-insensitive, matching strongSwan).
     identity = sa.get('remote-eap-id') or sa.get('remote-xauth-id')
     if identity:
-        return identity == user['username']
+        id_cf = str(identity).casefold()
+        if id_cf == str(user['username']).casefold():
+            return True
+        if certs_by_id and user.get('cert_id') in certs_by_id:
+            san = (certs_by_id[user['cert_id']].get('san') or '').casefold()
+            if san and id_cf == san:
+                return True
+        return False
     # Mutual certificate / pubkey auth: match exact conn name `user-<id>`
     return sa.get('name') == 'user-' + str(user['id'])
 
 
-def user_runtime(users, sas=None):
-    from store import get_telemetry_map, record_telemetry_batch
+def user_runtime(users, sas=None, certs=None):
+    from store import get_telemetry_map, record_telemetry_batch, rows, lock
     telem = get_telemetry_map('users')
+    if certs is None:
+        try:
+            with lock:
+                certs = rows('certs')
+        except Exception:
+            certs = []
+    certs_by_id = {c['id']: c for c in (certs or [])}
 
     def unknown(uid):
         t = telem.get(uid) or {}
@@ -120,7 +134,7 @@ def user_runtime(users, sas=None):
         for user in users:
             sessions = []
             for sa in sas:
-                if not _user_matches_sa(user, sa):
+                if not _user_matches_sa(user, sa, certs_by_id=certs_by_id):
                     continue
                 children = []
                 for child in (sa.get('child-sas') or {}).values():
@@ -311,8 +325,9 @@ def site_runtime(sites, sas=None):
     return states
 
 
-def tunnels_summary(users, sites, connections):
+def tunnels_summary(users, sites, connections, groups=None, certs=None):
     """Unified monitoring snapshot across C2S, Multi-Site S2S, Hub S2S, and Direct S2S."""
+    from store import effective_user_policy
     telemetry_available = True
     try:
         sas = _read_sas()
@@ -320,7 +335,7 @@ def tunnels_summary(users, sites, connections):
         sas = None
         telemetry_available = False
 
-    u_rt = user_runtime(users, sas=sas)
+    u_rt = user_runtime(users, sas=sas, certs=certs)
     s_rt = site_runtime(sites, sas=sas)
     hubs = [c for c in connections if c.get('topology') == 'hub']
     directs = [c for c in connections if c.get('topology', 'direct') != 'hub']
@@ -334,6 +349,7 @@ def tunnels_summary(users, sites, connections):
     c2s_users_online = 0
     for u in users:
         rt = u_rt[u['id']]
+        _, eff_max = effective_user_policy(u, groups=groups)
         u_in = sum(ch['bytes_in'] for s in rt['sessions'] for ch in s['children'])
         u_out = sum(ch['bytes_out'] for s in rt['sessions'] for ch in s['children'])
         total_in += u_in
@@ -352,7 +368,7 @@ def tunnels_summary(users, sites, connections):
             'last_connected_at': rt.get('last_connected_at'),
             'last_remote_host': rt.get('last_remote_host'),
             'session_count': rt['session_count'],
-            'max_sessions': u.get('max_sessions', 3),
+            'max_sessions': eff_max,
             'virtual_ips': rt['virtual_ips'],
             'bytes_in': u_in,
             'bytes_out': u_out,

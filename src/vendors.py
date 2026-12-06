@@ -96,7 +96,7 @@ def render_generic(site_label, local_id, local_subnets, remote_subnets,
         '[GATEWAY_HUB]',
         f'remote_gateway_ip  = {hub}',
         f'remote_ike_id      = {hub}',
-        f'protocol           = IPsec/IKEv2 (FIPS 140-2/140-3 aligned)',
+        f'protocol           = IPsec/IKEv2 (NIST-approved crypto presets)',
         f'udp_ports          = 500, 4500 (NAT-Traversal)',
         f'force_udp_encap    = {"yes (UDP 4500)" if encap else "auto"}',
         '',
@@ -335,7 +335,7 @@ def render_json_profile(site, local_id, local_subnets, remote_subnets,
         'site_name': site['name'],
         'protocol': 'IPsec/IKEv2',
         'ike_version': 'ikev2',
-        'fips_compliant': True,
+        'nist_approved_presets': True,
         'gateway': {
             'remote_address': hub,
             'remote_id': hub,
@@ -550,89 +550,92 @@ if up; then log "{active_msg}"; else log 'BELUM AKTIF'; exit 3; fi
 '''
 
 
+_IKE_MAP = {
+    'aes256-sha256-modp2048':        ('aes-256', 'sha256', 'modp2048', 'aes256-sha256',       '14', 'aes-cbc-256', 'sha256', '14', False),
+    'aes128-sha256-modp2048':        ('aes-128', 'sha256', 'modp2048', 'aes128-sha256',       '14', 'aes-cbc-128', 'sha256', '14', False),
+    'aes256-sha384-modp3072':        ('aes-256', 'sha384', 'modp3072', 'aes256-sha384',       '15', 'aes-cbc-256', 'sha384', '15', False),
+    'aes256-sha512-modp4096':        ('aes-256', 'sha512', 'modp4096', 'aes256-sha512',       '16', 'aes-cbc-256', 'sha512', '16', False),
+    'aes256-sha256-ecp256':          ('aes-256', 'sha256', 'ecp256',   'aes256-sha256',       '19', 'aes-cbc-256', 'sha256', '19', False),
+    'aes128-sha256-ecp256':          ('aes-128', 'sha256', 'ecp256',   'aes128-sha256',       '19', 'aes-cbc-128', 'sha256', '19', False),
+    'aes256-sha384-ecp384':          ('aes-256', 'sha384', 'ecp384',   'aes256-sha384',       '20', 'aes-cbc-256', 'sha384', '20', False),
+    'aes256gcm16-prfsha384-ecp384':  ('aes-256', 'sha384', 'ecp384',   'aes256gcm-prfsha384', '20', 'aes-gcm-256', 'sha384', '20', True),
+    'aes256gcm16-prfsha256-modp2048':('aes-256', 'sha256', 'modp2048', 'aes256gcm-prfsha256', '14', 'aes-gcm-256', 'sha256', '14', True),
+    'aes256gcm16-prfsha256-modp3072':('aes-256', 'sha256', 'modp3072', 'aes256gcm-prfsha256', '15', 'aes-gcm-256', 'sha256', '15', True),
+    'aes128gcm16-prfsha256-ecp256':  ('aes-128', 'sha256', 'ecp256',   'aes128gcm-prfsha256', '19', 'aes-gcm-128', 'sha256', '19', True),
+}
+
+_ESP_MAP = {
+    'aes256-sha256':          ('auth-algorithms=sha256 enc-algorithms=aes-256-cbc', 'none',     'aes256-sha256', None, 'esp-aes 256 esp-sha256-hmac', None),
+    'aes128-sha256':          ('auth-algorithms=sha256 enc-algorithms=aes-128-cbc', 'none',     'aes128-sha256', None, 'esp-aes 128 esp-sha256-hmac', None),
+    'aes256-sha384':          ('auth-algorithms=sha384 enc-algorithms=aes-256-cbc', 'none',     'aes256-sha384', None, 'esp-aes 256 esp-sha384-hmac', None),
+    'aes256-sha256-modp2048': ('auth-algorithms=sha256 enc-algorithms=aes-256-cbc', 'modp2048', 'aes256-sha256', '14', 'esp-aes 256 esp-sha256-hmac', 'group14'),
+    'aes256-sha256-modp3072': ('auth-algorithms=sha256 enc-algorithms=aes-256-cbc', 'modp3072', 'aes256-sha256', '15', 'esp-aes 256 esp-sha256-hmac', 'group15'),
+    'aes256-sha384-modp3072': ('auth-algorithms=sha384 enc-algorithms=aes-256-cbc', 'modp3072', 'aes256-sha384', '15', 'esp-aes 256 esp-sha384-hmac', 'group15'),
+    'aes256-sha384-ecp384':   ('auth-algorithms=sha384 enc-algorithms=aes-256-cbc', 'ecp384',   'aes256-sha384', '20', 'esp-aes 256 esp-sha384-hmac', 'group20'),
+    'aes256-sha256-ecp256':   ('auth-algorithms=sha256 enc-algorithms=aes-256-cbc', 'ecp256',   'aes256-sha256', '19', 'esp-aes 256 esp-sha256-hmac', 'group19'),
+    'aes128-sha256-ecp256':   ('auth-algorithms=sha256 enc-algorithms=aes-128-cbc', 'ecp256',   'aes128-sha256', '19', 'esp-aes 128 esp-sha256-hmac', 'group19'),
+    'aes256gcm16':            ('enc-algorithms=aes-256-gcm',                        'none',     'aes256gcm',     None, 'esp-gcm 256',                 None),
+    'aes256gcm16-ecp384':     ('enc-algorithms=aes-256-gcm',                        'ecp384',   'aes256gcm',     '20', 'esp-gcm 256',                 'group20'),
+    'aes256gcm16-modp2048':   ('enc-algorithms=aes-256-gcm',                        'modp2048', 'aes256gcm',     '14', 'esp-gcm 256',                 'group14'),
+    'aes256gcm16-modp3072':   ('enc-algorithms=aes-256-gcm',                        'modp3072', 'aes256gcm',     '15', 'esp-gcm 256',                 'group15'),
+    'aes128gcm16':            ('enc-algorithms=aes-128-gcm',                        'none',     'aes128gcm',     None, 'esp-gcm 128',                 None),
+    'aes128gcm16-ecp256':     ('enc-algorithms=aes-128-gcm',                        'ecp256',   'aes128gcm',     '19', 'esp-gcm 128',                 'group19'),
+}
+
+
 def _parse_ike_proposal(ike_proposals):
-    """Map strongSwan IKEv2 proposal string to vendor-specific parameters."""
+    """Map strongSwan IKEv2 proposal string to exact vendor-specific parameters."""
     tokens = [t.strip().lower() for t in str(ike_proposals or '').split(',') if t.strip()]
-    first = tokens[0] if tokens else 'aes256-sha256-modp2048'
-    if 'ecp384' in first:
-        mt_dh, fg_dh, cisco_dh = 'ecp384', '20', '20'
-    elif 'modp3072' in first:
-        mt_dh, fg_dh, cisco_dh = 'modp3072', '15', '15'
-    else:
-        mt_dh, fg_dh, cisco_dh = 'modp2048', '14', '14'
-
-    if 'aes256gcm16' in first:
-        mt_enc, mt_hash = 'aes-256', 'sha384'
-        cisco_enc, cisco_int = 'aes-gcm-256', 'sha384'
-    elif 'aes128' in first:
-        mt_enc, mt_hash = 'aes-128', 'sha256'
-        cisco_enc, cisco_int = 'aes-cbc-128', 'sha256'
-    elif 'sha384' in first:
-        mt_enc, mt_hash = 'aes-256', 'sha384'
-        cisco_enc, cisco_int = 'aes-cbc-256', 'sha384'
-    else:
-        mt_enc, mt_hash = 'aes-256', 'sha256'
-        cisco_enc = 'aes-cbc-256 aes-cbc-128' if any('aes128' in t for t in tokens) else 'aes-cbc-256'
-        cisco_int = 'sha256'
-
+    if not tokens:
+        tokens = ['aes256-sha256-modp2048']
+    first = tokens[0]
+    mt_enc, mt_hash, mt_dh, _, fg_dh, cisco_enc, cisco_int, cisco_dh, is_gcm = _IKE_MAP.get(
+        first, _IKE_MAP['aes256-sha256-modp2048']
+    )
     fg_props = []
-    for t in (tokens or ['aes256-sha256-modp2048', 'aes128-sha256-modp2048']):
-        if 'aes256gcm16' in t:
-            p = 'aes256gcm-prfsha384'
-        elif 'aes256-sha384' in t:
-            p = 'aes256-sha384'
-        elif 'aes128-sha256' in t:
-            p = 'aes128-sha256'
-        else:
-            p = 'aes256-sha256'
-        if p not in fg_props:
-            fg_props.append(p)
+    fg_dhs = []
+    for t in tokens:
+        row = _IKE_MAP.get(t, _IKE_MAP['aes256-sha256-modp2048'])
+        if row[3] not in fg_props:
+            fg_props.append(row[3])
+        if row[4] not in fg_dhs:
+            fg_dhs.append(row[4])
+    if not is_gcm and any(t.startswith('aes128-sha256') for t in tokens) and 'aes-cbc-128' not in cisco_enc:
+        cisco_enc = f'{cisco_enc} aes-cbc-128'
     return {
         'mt_enc': mt_enc,
         'mt_hash': mt_hash,
         'mt_dh': mt_dh,
         'fg_proposal': ' '.join(fg_props),
-        'fg_dh': fg_dh,
+        'fg_dh': ' '.join(fg_dhs) if fg_dhs else fg_dh,
         'cisco_enc': cisco_enc,
         'cisco_int': cisco_int,
         'cisco_dh': cisco_dh,
-        'is_gcm': 'gcm' in first,
+        'is_gcm': is_gcm,
     }
 
 
 def _parse_esp_proposal(esp_proposals):
-    """Map strongSwan ESP proposal string to vendor-specific parameters."""
+    """Map strongSwan ESP proposal string to exact vendor-specific parameters including PFS."""
     tokens = [t.strip().lower() for t in str(esp_proposals or '').split(',') if t.strip()]
-    first = tokens[0] if tokens else 'aes256-sha256'
-    if 'aes256gcm16' in first:
-        mt_line = 'enc-algorithms=aes-256-gcm'
-        cisco_ts = 'esp-gcm 256'
-    elif 'aes256-sha384' in first:
-        mt_line = 'auth-algorithms=sha384 enc-algorithms=aes-256-cbc'
-        cisco_ts = 'esp-aes 256 esp-sha384-hmac'
-    elif 'aes128-sha256' in first:
-        mt_line = 'auth-algorithms=sha256 enc-algorithms=aes-128-cbc'
-        cisco_ts = 'esp-aes 128 esp-sha256-hmac'
-    else:
-        mt_line = 'auth-algorithms=sha256 enc-algorithms=aes-256-cbc'
-        cisco_ts = 'esp-aes 256 esp-sha256-hmac'
-
+    if not tokens:
+        tokens = ['aes256-sha256']
+    first = tokens[0]
+    mt_esp, mt_pfs, _, fg_dh, cisco_ts, cisco_pfs = _ESP_MAP.get(
+        first, _ESP_MAP['aes256-sha256']
+    )
     fg_props = []
-    for t in (tokens or ['aes256-sha256', 'aes128-sha256']):
-        if 'aes256gcm16' in t:
-            p = 'aes256gcm'
-        elif 'aes256-sha384' in t:
-            p = 'aes256-sha384'
-        elif 'aes128-sha256' in t:
-            p = 'aes128-sha256'
-        else:
-            p = 'aes256-sha256'
-        if p not in fg_props:
-            fg_props.append(p)
+    for t in tokens:
+        row = _ESP_MAP.get(t, _ESP_MAP['aes256-sha256'])
+        if row[2] not in fg_props:
+            fg_props.append(row[2])
     return {
-        'mt_esp': mt_line,
+        'mt_esp': mt_esp,
+        'mt_pfs': mt_pfs,
         'fg_proposal': ' '.join(fg_props),
+        'fg_pfs_dh': fg_dh,
         'cisco_ts': cisco_ts,
+        'cisco_pfs': cisco_pfs,
     }
 
 
@@ -673,7 +676,7 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
         f'# RAHASIA: jaga file ini privat (berisi kredensial IPsec).',
         '',
         f'/ip ipsec profile add name="{name}-prof" hash-algorithm={ike["mt_hash"]} enc-algorithm={ike["mt_enc"]} dh-group={ike["mt_dh"]} lifetime={ike_lifetime}s dpd-interval={dpd_delay}s dpd-maximum-failures=5 nat-traversal=yes',
-        f'/ip ipsec proposal add name="{name}-prop" {esp["mt_esp"]} lifetime={esp_lifetime}s pfs-group=none',
+        f'/ip ipsec proposal add name="{name}-prop" {esp["mt_esp"]} lifetime={esp_lifetime}s pfs-group={esp["mt_pfs"]}',
         f'/ip ipsec peer add name="{name}" address={hub}/32 profile="{name}-prof" exchange-mode=ike2 send-initial-contact=yes',
         identity_line,
         '',
@@ -707,6 +710,12 @@ def render_mikrotik(site_label, local_id, local_subnets, remote_subnets,
                     f'action=masquerade comment="{name}-in-nat"'
                 )
     lines += [
+        '',
+        '# Izinkan trafik masuk/forward dari tunnel IPsec & kecualikan dari FastTrack agar tidak ter-drop defconf',
+        f'/ip firewall filter add chain=input ipsec-policy=in,ipsec action=accept place-before=0 comment="{name}-ipsec-in"',
+        f'/ip firewall filter add chain=forward ipsec-policy=in,ipsec action=accept place-before=0 comment="{name}-ipsec-fwd-in"',
+        f'/ip firewall filter add chain=forward ipsec-policy=out,ipsec action=accept place-before=0 comment="{name}-ipsec-fwd-out"',
+        '# Jika RouterOS memakai rule FastTrack, pastikan rule fasttrack-connection menambahkan ipsec-policy=out,none (dan ipsec-policy=in,none).',
         '',
         '# Clamp MSS TCP ke 1300 untuk mencegah fragmentasi IPsec',
     ]
@@ -772,11 +781,16 @@ def render_fortigate(site_label, local_id, local_subnets, remote_subnets,
         l_ip, l_mask, _ = _net_mask(l_sub)
         for r_sub in remotes_:
             r_ip, r_mask, _ = _net_mask(r_sub)
+            pfs_lines = (
+                ['        set pfs enable', f'        set dhgrp {esp["fg_pfs_dh"]}']
+                if esp.get('fg_pfs_dh')
+                else ['        set pfs disable']
+            )
             lines += [
                 f'    edit "{name}_p2_{idx}"',
                 f'        set phase1name "{name}"',
                 f'        set proposal {esp["fg_proposal"]}',
-                '        set pfs disable',
+                *pfs_lines,
                 f'        set keylifeseconds {esp_lifetime}',
                 '        set auto-negotiate enable',
                 f'        set src-subnet {l_ip} {l_mask}',
@@ -875,6 +889,7 @@ def render_cisco(site_label, local_id, local_subnets, remote_subnets,
         f'crypto map VPNAAS-MAP 10 ipsec-isakmp',
         f' set peer {hub}',
         f' set transform-set VPNAAS-TS-{name}',
+        *( [f' set pfs {esp["cisco_pfs"]}'] if esp.get('cisco_pfs') else [] ),
         f' set ikev2-profile VPNAAS-PROF-{name}',
         f' match address VPNAAS-ACL-{name}',
         '!',

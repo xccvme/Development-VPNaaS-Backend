@@ -364,11 +364,13 @@ def test_c2s_enterprise_access_modes_vpc_specific_and_all_sites():
         assert f"ip saddr {u_all['virtual_ip']} ip daddr 192.168.151.0/24 rt ipsec exists accept" in fw_now
         assert f"ip saddr {u_all['virtual_ip']} ip daddr 192.168.152.0/24 rt ipsec exists accept" in fw_now
 
-        # Verify /api/gateway FIPS metadata & MikroTik inbound NAT masquerade
+        # Verify /api/gateway honest FIPS metadata & MikroTik inbound NAT masquerade
         gw = c.get('/api/gateway').json()
-        assert gw['protocol'] == 'IPsec/IKEv2' and gw['fips_compliant'] is True and 'FIPS' in gw['fips_profile']
+        assert gw['protocol'] == 'IPsec/IKEv2' and gw['fips_compliant'] is False and gw['crypto_profile'] == 'compat'
         assert gw['capabilities']['c2s_allow_all_sites'] is True and gw['capabilities']['site_last_connected'] is True
         assert '10.10.7.0/24' in gw['vpc_cidrs']
+        fs = c.get('/api/fips-status').json()
+        assert fs['fips_compliant'] is False and 'checks' in fs and 'kernel_fips_enabled' in fs['checks']
 
         mt_nat = c.get(f"/api/sites/{sa['id']}/config?vendor=mikrotik").text
         assert 'action=masquerade comment="vpnaas-ent-site-a-in-nat"' in mt_nat
